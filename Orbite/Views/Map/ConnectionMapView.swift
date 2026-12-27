@@ -416,6 +416,7 @@ enum LabelMetrics {
 
     static func width(_ text: String) -> CGFloat {
         if let cached = cache[text] { return cached }
+        if cache.count > 4_000 { cache.removeAll(keepingCapacity: true) }
         let width = ceil((text as NSString).size(withAttributes: [.font: font]).width)
         cache[text] = width
         return width

@@ -7,6 +7,7 @@ final class WidgetPublisher {
     private var last: WidgetSnapshot?
     private var lastReload: Date?
     private var timer: Timer?
+    private let ioQueue = DispatchQueue(label: "app.matis.Orbite.widget", qos: .utility)
 
     func start(model: AppModel) {
         guard timer == nil, WidgetSnapshot.file != nil else { return }
@@ -46,15 +47,15 @@ final class WidgetPublisher {
         var comparable = snapshot
         comparable.date = last?.date ?? snapshot.date
         guard comparable != last else { return }
-        do {
-            try JSONEncoder().encode(snapshot).write(to: file, options: .atomic)
-            last = snapshot
-        } catch {
-            return
-        }
-        if lastReload.map({ Date().timeIntervalSince($0) >= 15 * 60 }) ?? true {
-            lastReload = Date()
-            WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshot.widgetKind)
+        last = snapshot
+        let shouldReload = lastReload.map { Date().timeIntervalSince($0) >= 15 * 60 } ?? true
+        if shouldReload { lastReload = Date() }
+        ioQueue.async {
+            guard let data = try? JSONEncoder().encode(snapshot),
+                  (try? data.write(to: file, options: .atomic)) != nil else { return }
+            if shouldReload {
+                WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshot.widgetKind)
+            }
         }
     }
 }

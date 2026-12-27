@@ -8,19 +8,31 @@ private struct GlobeUniforms {
     var ocean: SIMD4<Float>
     var sun: SIMD4<Float>
     var night: SIMD4<Float>
+    var outBasis: SIMD4<Float>
+    var eastBasis: SIMD4<Float>
+    var northBasis: SIMD4<Float>
     var center: SIMD2<Float>
+    var drawableSize: SIMD2<Float>
     var radius: Float
-    var latitude: Float
     var longitude: Float
-    var lod: Float
     var hasTexture: Float
+    var patchCount: Float
 }
 
-/// The Earth itself, drawn by Metal: a sphere wearing the Plan map, with its atmosphere.
-/// Draws only when the camera or the texture changes, in the same Core Animation transaction as the
+/// Mirrors GlobePatch in Globe.metal.
+private struct GlobePatchUniforms {
+    var corner = SIMD2<Float>.zero
+    var size = SIMD2<Float>.one
+    var opacity: Float = 0
+}
+
+/// The Earth itself, drawn by Metal: a sphere wearing the Plan map, sharper pieces of it up close, and its
+/// atmosphere. Draws only when the camera or the map changes, in the same Core Animation transaction as the
 /// SwiftUI places over it: the globe and its pins move in the same frame.
 struct GlobeSurface: NSViewRepresentable {
     let camera: GlobeCamera
+    /// Where the globe is flying to: the sharp map of that place loads on the way.
+    var landing: GlobeCamera? = nil
     let texture: CGImage?
     let dark: Bool
     /// Unit vector towards the light, Earth-fixed: the sun, or a fixed light from the upper left.
@@ -35,9 +47,11 @@ struct GlobeSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> MTKView { context.coordinator.makeView() }
 
     func updateNSView(_ view: MTKView, context: Context) {
-        context.coordinator.update(view, camera: camera, texture: texture, dark: dark, light: light, dayNight: dayNight,
-                                   shift: shift)
+        context.coordinator.update(view, camera: camera, landing: landing, texture: texture, dark: dark, light: light,
+                                   dayNight: dayNight, shift: shift)
     }
+
+    static func dismantleNSView(_ view: MTKView, coordinator: GlobeRenderer) { coordinator.stop() }
 }
 
 /// Lets the mouse through to SwiftUI, which turns the globe and handles the clicks on the places.
@@ -48,10 +62,17 @@ private final class GlobeMetalView: MTKView {
 final class GlobeRenderer: NSObject, MTKViewDelegate {
     private let device = MTLCreateSystemDefaultDevice()
     private lazy var queue = device?.makeCommandQueue()
-    private lazy var pipeline: MTLRenderPipelineState? = makePipeline()
+    private lazy var pipeline: MTLRenderPipelineState? = device.flatMap { Self.makePipeline(device: $0) }
     private var texture: MTLTexture?
     private var textureSource: CGImage?
+    private lazy var detail: GlobeDetail? = queue.map { GlobeDetail(queue: $0) }
+    /// Draws the frames of a fade while the globe is still. When it moves, its own frames carry the fade along:
+    /// two for one refresh would wait for each other.
+    private var fades: CADisplayLink?
+    private weak var faded: MTKView?
+    private var movedAt: CFTimeInterval = 0
     private var camera = GlobeCamera(latitude: 0, longitude: 0, radius: 100)
+    private var landing: GlobeCamera?
     private var dark = false
     private var light = SIMD3<Double>(1, 0, 0)
     private var dayNight = false
@@ -69,22 +90,33 @@ final class GlobeRenderer: NSObject, MTKViewDelegate {
         (view.layer as? CAMetalLayer)?.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         // Presented with the transaction SwiftUI commits, not whenever the GPU is done.
         (view.layer as? CAMetalLayer)?.presentsWithTransaction = true
+        detail?.onLoad = { [weak view] in view?.needsDisplay = true }
         return view
     }
 
-    func update(_ view: MTKView, camera: GlobeCamera, texture source: CGImage?, dark: Bool,
+    func stop() {
+        fades?.invalidate()
+        fades = nil
+        detail?.clear()
+        texture = nil
+        textureSource = nil
+    }
+
+    func update(_ view: MTKView, camera: GlobeCamera, landing: GlobeCamera?, texture source: CGImage?, dark: Bool,
                 light: SIMD3<Double>, dayNight: Bool, shift: CGFloat) {
         if source !== textureSource {
             textureSource = source
             if let source { upload(source, to: view) }
         }
-        guard camera != self.camera || dark != self.dark || light != self.light || dayNight != self.dayNight
-            || shift != self.shift else { return }
+        guard camera != self.camera || landing != self.landing || dark != self.dark || light != self.light
+            || dayNight != self.dayNight || shift != self.shift else { return }
         self.camera = camera
+        self.landing = landing
         self.dark = dark
         self.light = light
         self.dayNight = dayNight
         self.shift = shift
+        movedAt = CACurrentMediaTime()
         // Now, inside SwiftUI's update, where the places take their new positions: not at the next display pass.
         view.draw()
     }
@@ -107,39 +139,50 @@ final class GlobeRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    fileprivate static func uniforms(camera: GlobeCamera, drawableSize: CGSize, scale: Float, texture: MTLTexture?,
-                                     dark: Bool, light: SIMD3<Double>, dayNight: Bool, shift: Float = 0) -> GlobeUniforms {
-        let radius = Float(camera.radius) * scale
-        var lod: Float = 0
-        if let texture {
-            // Texels per screen pixel along the equator, at the middle of the disc.
-            lod = max(0, log2(Float(texture.width) / (2 * .pi * radius)))
-        }
-        return GlobeUniforms(
+    /// Draws the globe into `encoder`, in a drawable of `size` pixels, `scale` of them to the point.
+    fileprivate static func encode(_ encoder: MTLRenderCommandEncoder, pipeline: MTLRenderPipelineState,
+                                   camera: GlobeCamera, size: CGSize, scale: Float, texture: MTLTexture?,
+                                   patches: [GlobeDetail.Patch] = [], dark: Bool, light: SIMD3<Double>, dayNight: Bool,
+                                   shift: Float = 0) {
+        guard size.width > 0, size.height > 0 else { return }
+        let latitude = camera.latitude * .pi / 180
+        let longitude = camera.longitude * .pi / 180
+        let sinLat = Float(sin(latitude)), cosLat = Float(cos(latitude))
+        let sinLon = Float(sin(longitude)), cosLon = Float(cos(longitude))
+        let patches = patches.filter { $0.opacity > 0 }.suffix(GlobeDetail.maxPatches)
+        var uniforms = GlobeUniforms(
             glow: dark ? SIMD4(0.36, 0.62, 1.0, 0.55) : SIMD4(0.50, 0.74, 1.0, 0.65),
             ocean: dark ? SIMD4(0.11, 0.17, 0.30, 1) : SIMD4(0.55, 0.76, 0.95, 1),
             sun: SIMD4(Float(light.x), Float(light.y), Float(light.z), 0),
             // The dark map is already dim: its night side keeps more. Alpha 0: no night at all.
             night: dark ? SIMD4(0.30, 0.34, 0.50, dayNight ? 1 : 0) : SIMD4(0.20, 0.24, 0.38, dayNight ? 1 : 0),
-            center: SIMD2(Float(drawableSize.width) / 2 + shift * scale, Float(drawableSize.height) / 2),
-            radius: radius,
-            latitude: Float(camera.latitude * .pi / 180),
-            longitude: Float(camera.longitude * .pi / 180),
-            lod: lod,
-            hasTexture: texture == nil ? 0 : 1)
+            outBasis: SIMD4(cosLat * cosLon, cosLat * sinLon, sinLat, sinLat),
+            eastBasis: SIMD4(-sinLon, cosLon, 0, cosLat),
+            northBasis: SIMD4(-sinLat * cosLon, -sinLat * sinLon, cosLat, 0),
+            center: SIMD2(Float(size.width) / 2 + shift * scale, Float(size.height) / 2),
+            drawableSize: SIMD2(Float(size.width), Float(size.height)),
+            radius: Float(camera.radius) * scale,
+            longitude: Float(longitude),
+            hasTexture: texture == nil ? 0 : 1,
+            patchCount: Float(patches.count))
+        var pieces = [GlobePatchUniforms](repeating: GlobePatchUniforms(), count: GlobeDetail.maxPatches)
+        for (index, patch) in patches.enumerated() {
+            // From the middle of the view, worked out in double precision: single would shake the map up close.
+            pieces[index] = GlobePatchUniforms(corner: SIMD2(Float(patch.rect.west - longitude), Float(patch.rect.north)),
+                                               size: SIMD2(Float(patch.rect.width), Float(patch.rect.height)),
+                                               opacity: Float(patch.opacity))
+            encoder.setFragmentTexture(patch.texture, index: 1 + index)
+        }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<GlobeUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GlobeUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&pieces, length: MemoryLayout<GlobePatchUniforms>.stride * pieces.count, index: 1)
+        encoder.setFragmentTexture(texture, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     }
 
     fileprivate static func makePipeline(device: MTLDevice) -> MTLRenderPipelineState? {
         guard let library = device.makeDefaultLibrary() else { return nil }
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "globeVertex")
-        descriptor.fragmentFunction = library.makeFunction(name: "globeFragment")
-        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-        return try? device.makeRenderPipelineState(descriptor: descriptor)
-    }
-
-    private func makePipeline() -> MTLRenderPipelineState? {
-        guard let device, let library = device.makeDefaultLibrary() else { return nil }
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "globeVertex")
         descriptor.fragmentFunction = library.makeFunction(name: "globeFragment")
@@ -156,17 +199,30 @@ final class GlobeRenderer: NSObject, MTKViewDelegate {
               let drawable = view.currentDrawable, view.bounds.width > 0,
               let commands = queue.makeCommandBuffer(),
               let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
-        var uniforms = Self.uniforms(camera: camera, drawableSize: view.drawableSize,
-                                     scale: Float(view.drawableSize.width / view.bounds.width), texture: texture,
-                                     dark: dark, light: light, dayNight: dayNight, shift: Float(shift))
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GlobeUniforms>.stride, index: 0)
-        encoder.setFragmentTexture(texture, index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        let scale = view.drawableSize.width / view.bounds.width
+        detail?.follow(camera, landing: landing, size: view.bounds.size, shift: shift, scale: scale, dark: dark)
+        let fading = detail?.advance(to: CACurrentMediaTime()) ?? false
+        Self.encode(encoder, pipeline: pipeline, camera: camera, size: view.drawableSize, scale: Float(scale),
+                    texture: texture, patches: detail?.patches ?? [], dark: dark, light: light, dayNight: dayNight,
+                    shift: Float(shift))
         encoder.endEncoding()
         commands.commit()
         commands.waitUntilScheduled()
         drawable.present()
+
+        if !fading {
+            fades?.invalidate()
+            fades = nil
+        } else if fades == nil {
+            let link = view.displayLink(target: self, selector: #selector(drawFade(_:)))
+            link.add(to: .main, forMode: .common)
+            fades = link
+            faded = view
+        }
+    }
+
+    @objc private func drawFade(_ link: CADisplayLink) {
+        if CACurrentMediaTime() - movedAt > 1.5 * link.duration { faded?.draw() }
     }
 }
 
@@ -178,8 +234,9 @@ enum GlobeSnapshot {
         commands.waitUntilCompleted()
     }
 
-    static func render(camera: GlobeCamera, size: CGSize, scale: CGFloat, texture image: CGImage?, dark: Bool,
-                       light: SIMD3<Double>, dayNight: Bool) async -> CGImage? {
+    static func render(camera: GlobeCamera, size: CGSize, scale: CGFloat, texture image: CGImage?,
+                       patches: [GlobeDetail.Patch] = [], dark: Bool, light: SIMD3<Double>,
+                       dayNight: Bool) async -> CGImage? {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
               let pipeline = GlobeRenderer.makePipeline(device: device) else { return nil }
         var texture: MTLTexture?
@@ -204,12 +261,9 @@ enum GlobeSnapshot {
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         pass.colorAttachments[0].storeAction = .store
         guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return nil }
-        var uniforms = GlobeRenderer.uniforms(camera: camera, drawableSize: CGSize(width: width, height: height),
-                                              scale: Float(scale), texture: texture, dark: dark, light: light, dayNight: dayNight)
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GlobeUniforms>.stride, index: 0)
-        encoder.setFragmentTexture(texture, index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        GlobeRenderer.encode(encoder, pipeline: pipeline, camera: camera, size: CGSize(width: width, height: height),
+                             scale: Float(scale), texture: texture, patches: patches, dark: dark, light: light,
+                             dayNight: dayNight)
         encoder.endEncoding()
         finish(commands)
 

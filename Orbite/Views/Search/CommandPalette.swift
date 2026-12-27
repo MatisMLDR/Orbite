@@ -5,12 +5,13 @@ import SwiftUI
 struct CommandPalette: View {
     @Environment(AppModel.self) private var model
     @State private var query = ""
-    @State private var items: [SearchItem] = []
+    @State private var index = SearchIndex.Prepared([])
+    @State private var results: [SearchItem] = []
+    @State private var openedAt = 0
     @State private var highlighted = 0
     @FocusState private var focused: Bool
 
     var body: some View {
-        let results = SearchIndex.rank(query, in: items, limit: 12)
         ZStack(alignment: .top) {
             Color.black.opacity(0.12)
                 .ignoresSafeArea()
@@ -29,7 +30,10 @@ struct CommandPalette: View {
                         .onKeyPress(.downArrow) { move(1, count: results.count); return .handled }
                         .onKeyPress(.upArrow) { move(-1, count: results.count); return .handled }
                         .onKeyPress(.escape) { close(); return .handled }
-                        .onChange(of: query) { highlighted = 0 }
+                        .onChange(of: query) {
+                            highlighted = 0
+                            results = index.rank(query, limit: 12)
+                        }
                 }
                 .padding(.horizontal, 18)
                 .frame(height: 54)
@@ -40,7 +44,7 @@ struct CommandPalette: View {
                         ScrollView {
                             VStack(spacing: 2) {
                                 ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
-                                    PaletteRow(item: item, highlighted: index == highlighted, now: model.store.now)
+                                    PaletteRow(item: item, highlighted: index == highlighted, now: openedAt)
                                         .id(index)
                                         .onTapGesture { choose(item) }
                                         .onHover { if $0 { highlighted = index } }
@@ -66,7 +70,10 @@ struct CommandPalette: View {
             .padding(.top, 90)
         }
         .onAppear {
-            items = SearchCatalog.items(model: model)
+            openedAt = model.store.now
+            let prepared = SearchIndex.Prepared(SearchCatalog.items(model: model))
+            index = prepared
+            results = prepared.rank(query, limit: 12)
             focused = true
         }
     }

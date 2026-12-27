@@ -58,6 +58,8 @@ struct SettingsView: View {
                 .disabled(!ui.menuBarEnabled)
             }
             .formStyle(.grouped)
+            .onAppear { model.menuBarFeed.setPreviewing(true, store: model.store) }
+            .onDisappear { model.menuBarFeed.setPreviewing(false, store: model.store) }
             .tabItem { Label("Menu Bar", systemImage: "menubar.rectangle") }
 
             Form {

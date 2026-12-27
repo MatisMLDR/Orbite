@@ -8,6 +8,7 @@ struct HostInspector: View {
 
     var body: some View {
         let store = model.store
+        let _ = store.tick
         let app = store.apps[host.appID]
         let kindText: String = switch host.kind {
         case .domain: String(localized: "Domain seen in DNS")
@@ -36,7 +37,7 @@ struct HostInspector: View {
                     InfoRow("Organization", HostLabel.cleanOrganization(organization))
                 }
                 InfoRow("IP addresses") {
-                    AddressList(addresses: host.addresses.sorted { IPSort.less($0, $1) })
+                    AddressList(addresses: IPSort.sorted(host.addresses))
                 }
                 if host.kind == .domain, let first = model.journal.firstSeen(appID: host.appID, domain: host.label) {
                     InfoRow("First contact", model.journal.firstSeenText(first))
@@ -120,6 +121,7 @@ struct ProcessInspector: View {
 
     var body: some View {
         let store = model.store
+        let _ = store.tick
         let app = store.apps[process.appID]
         let signature = process.path.isEmpty ? nil : model.resolver.signature(path: process.path)
         let livePIDs = process.pids.filter { kill($0, 0) == 0 || errno == EPERM }.sorted()
@@ -157,6 +159,7 @@ struct SiteInspector: View {
 
     var body: some View {
         let store = model.store
+        let _ = store.tick
         let place = site.place
         let distance = GeoMath.distanceKm(model.home.coordinate, site.coordinate)
         let apps = site.appIDs.compactMap { store.apps[$0] }.sorted { $0.window.total > $1.window.total }
@@ -193,7 +196,7 @@ struct SiteInspector: View {
                     InfoRow("Organizations") { ValueList(values: site.organizations.sorted(), limit: 3) }
                 }
                 InfoRow("Domains") { ValueList(values: site.labels.sorted(), limit: 5) }
-                InfoRow("IP addresses") { AddressList(addresses: site.addresses.sorted { IPSort.less($0, $1) }) }
+                InfoRow("IP addresses") { AddressList(addresses: IPSort.sorted(site.addresses)) }
                 let ports = site.ports.sorted()
                 if !ports.isEmpty {
                     InfoRow("Ports") { ValueList(values: ports.map { Format.port($0.port, transport: $0.transport) }, limit: 3) }

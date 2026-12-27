@@ -53,7 +53,12 @@ nonisolated struct NetTopSample: Sendable {
 /// Parses `nettop -L 0 -n -x -J interface,state,bytes_in,bytes_out,re-tx,rtt_avg`.
 /// Each sample starts with a header line, then one line per process followed by its flows.
 nonisolated struct NetTopParser {
-    private var columns: [String: Int] = [:]
+    private var interfaceCol: Int?
+    private var stateCol: Int?
+    private var bytesInCol: Int?
+    private var bytesOutCol: Int?
+    private var retxCol: Int?
+    private var rttCol: Int?
     private var processes: [NetTopProcess] = []
     private var started = false
 
@@ -66,9 +71,22 @@ nonisolated struct NetTopParser {
         if Self.isHeader(fields) {
             var finished: NetTopSample?
             if started { finished = NetTopSample(date: now, processes: processes) }
-            columns = [:]
+            interfaceCol = nil
+            stateCol = nil
+            bytesInCol = nil
+            bytesOutCol = nil
+            retxCol = nil
+            rttCol = nil
             for (index, name) in fields.enumerated() where !name.isEmpty {
-                columns[String(name)] = index
+                switch name {
+                case "interface": interfaceCol = index
+                case "state": stateCol = index
+                case "bytes_in": bytesInCol = index
+                case "bytes_out": bytesOutCol = index
+                case "re-tx": retxCol = index
+                case "rtt_avg": rttCol = index
+                default: break
+                }
             }
             processes = []
             started = true
@@ -97,26 +115,28 @@ nonisolated struct NetTopParser {
         fields.contains("bytes_in") && (fields.first == "" || fields.first == "time")
     }
 
-    private func field(_ name: String, _ fields: [Substring]) -> Substring? {
-        guard let index = columns[name], index < fields.count else { return nil }
+    private func field(_ index: Int?, _ fields: [Substring]) -> Substring? {
+        guard let index, index < fields.count else { return nil }
         let value = fields[index]
         return value.isEmpty ? nil : value
     }
 
-    private func number(_ name: String, _ fields: [Substring]) -> UInt64 {
-        field(name, fields).flatMap { UInt64($0) } ?? 0
+    private func number(_ index: Int?, _ fields: [Substring]) -> UInt64 {
+        field(index, fields).flatMap { UInt64($0) } ?? 0
     }
 
     private func parseProcess(_ first: Substring, _ fields: [Substring]) -> NetTopProcess? {
-        let text = String(first)
-        var name = text
-        var pid: Int32 = 0
-        if let dot = text.lastIndex(of: "."), let value = Int32(text[text.index(after: dot)...]) {
-            name = String(text[..<dot])
+        let name: String
+        let pid: Int32
+        if let dot = first.lastIndex(of: "."), let value = Int32(first[first.index(after: dot)...]) {
+            name = String(first[..<dot])
             pid = value
+        } else {
+            name = String(first)
+            pid = 0
         }
         return NetTopProcess(name: name, pid: pid,
-                             bytesIn: number("bytes_in", fields), bytesOut: number("bytes_out", fields))
+                             bytesIn: number(bytesInCol, fields), bytesOut: number(bytesOutCol, fields))
     }
 
     private func parseFlow(_ first: Substring, _ fields: [Substring]) -> NetTopFlow? {
@@ -131,19 +151,20 @@ nonisolated struct NetTopParser {
         else if proto.hasPrefix("quic") { transport = .quic }
         else { transport = .other }
 
-        let rtt = field("rtt_avg", fields).flatMap { value -> Double? in
-            Double(value.split(separator: " ").first ?? "")
+        let rtt = field(rttCol, fields).flatMap { value -> Double? in
+            if let space = value.firstIndex(of: " ") { return Double(value[..<space]) }
+            return Double(value)
         }
         return NetTopFlow(
             transport: transport,
             isIPv6: isIPv6,
             local: Self.endpoint(rest[..<arrow.lowerBound], ipv6: isIPv6),
             remote: Self.endpoint(rest[arrow.upperBound...], ipv6: isIPv6),
-            interface: field("interface", fields).map(String.init) ?? "",
-            state: field("state", fields).map(String.init) ?? "",
-            bytesIn: number("bytes_in", fields),
-            bytesOut: number("bytes_out", fields),
-            retransmitted: number("re-tx", fields),
+            interface: field(interfaceCol, fields).map(String.init) ?? "",
+            state: field(stateCol, fields).map(String.init) ?? "",
+            bytesIn: number(bytesInCol, fields),
+            bytesOut: number(bytesOutCol, fields),
+            retransmitted: number(retxCol, fields),
             rtt: rtt)
     }
 
@@ -153,9 +174,9 @@ nonisolated struct NetTopParser {
         guard let index = text.lastIndex(of: separator) else {
             return SocketEndpoint(address: String(text), port: nil)
         }
-        var address = String(text[..<index])
-        if let percent = address.firstIndex(of: "%") { address = String(address[..<percent]) }
+        var addressSlice = text[..<index]
+        if let percent = addressSlice.firstIndex(of: "%") { addressSlice = addressSlice[..<percent] }
         let port = Int(text[text.index(after: index)...])
-        return SocketEndpoint(address: address, port: port)
+        return SocketEndpoint(address: String(addressSlice), port: port)
     }
 }

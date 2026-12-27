@@ -325,7 +325,8 @@ enum RecapImage {
         let home = model.home.coordinate
         let globeSize = CGSize(width: 520, height: 400)
         let camera = GlobeCamera(latitude: min(70, max(-70, home.latitude)), longitude: home.longitude, radius: 190)
-        let texture = await GlobeTexture.load(dark: true)
+        // Radius 190 pt @2x = 380 px → full circumference is ~2388 px; 2560 px exceeds native Retina density at 1/4 VRAM.
+        let texture = await GlobeTexture.loadThumbnail(dark: true, maxPixelSize: 2560)
         let sun = GlobeProjection.unit(GeoMath.subsolarPoint(at: .now))
         let globe = await GlobeSnapshot.render(camera: camera, size: globeSize, scale: 2, texture: texture, dark: true,
                                                light: sun, dayNight: false)

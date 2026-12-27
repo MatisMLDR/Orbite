@@ -205,7 +205,7 @@ struct HostRow: View {
                 .frame(width: 30, height: 17)
         }
         .padding(.vertical, 1)
-        .help(host.hostnames.sorted().prefix(6).joined(separator: "\n"))
+        .help(host.hostnames.count <= 1 ? (host.hostnames.first ?? "") : host.hostnames.sorted().prefix(6).joined(separator: "\n"))
     }
 
     static func symbol(_ kind: HostLabelKind) -> String {

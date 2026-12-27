@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// A table to export: one header row, then values already turned into text.
 nonisolated struct ExportTable: Sendable, Equatable {
@@ -43,8 +44,12 @@ nonisolated enum Exporter {
         return try JSONSerialization.data(withJSONObject: objects, options: [.prettyPrinted, .sortedKeys])
     }
 
+    private static let isoLock = OSAllocatedUnfairLock()
+    nonisolated(unsafe) private static let isoFormatter = ISO8601DateFormatter()
+
     static func iso(_ second: Int?) -> String {
         guard let second else { return "" }
-        return ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(second)))
+        let date = Date(timeIntervalSince1970: TimeInterval(second))
+        return isoLock.withLock { isoFormatter.string(from: date) }
     }
 }

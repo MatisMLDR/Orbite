@@ -6,7 +6,6 @@ struct InspectorView: View {
 
     var body: some View {
         let store = model.store
-        let _ = store.tick
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 switch model.ui.selection {
@@ -133,6 +132,7 @@ struct ThroughputSection: View {
 
     var body: some View {
         let store = model.store
+        let _ = store.tick
         let bins = store.histogram(for: selection)
         let span = store.window.span
         let binWidth = bins.count == 5 ? 60 : span.bins.width
@@ -161,6 +161,7 @@ struct AppInspector: View {
 
     var body: some View {
         let store = model.store
+        let _ = store.tick
         let hosts = store.sortedHosts(of: app, search: "")
         let livePIDs = app.processes.values.flatMap(\.pids).filter { kill($0, 0) == 0 || errno == EPERM }
         let mainPath = app.identity.bundlePath ?? app.identity.executablePath
@@ -221,14 +222,14 @@ struct ConnectionDetails: View {
     let live: Bool
 
     var body: some View {
-        let hostnames = hosts.flatMap { host in host.hostnames.isEmpty ? [host.label] : host.hostnames.sorted() }
-        let addresses = Array(Set(hosts.flatMap(\.addresses))).sorted { IPSort.less($0, $1) }
-        let ports = Set(hosts.flatMap(\.ports))
-        let tcp = ports.filter { $0.transport == .tcp }.sorted()
-        let udp = ports.filter { $0.transport != .tcp }.sorted()
-        let protocols = Set(ports.map(\.transport.label)).sorted()
-
         InspectorSection("Connection details") {
+            let hostnames = hosts.flatMap { host in host.hostnames.isEmpty ? [host.label] : host.hostnames.sorted() }
+            let addresses = IPSort.sorted(Set(hosts.flatMap(\.addresses)))
+            let ports = Set(hosts.flatMap(\.ports))
+            let tcp = ports.filter { $0.transport == .tcp }.sorted()
+            let udp = ports.filter { $0.transport != .tcp }.sorted()
+            let protocols = Set(ports.map(\.transport.label)).sorted()
+
             InfoGrid {
                 InfoRow("Period", model.store.window.isLive ? model.store.window.span.longLabel.capitalizedFirst
                         : Format.window(model.store.window, now: model.store.now))
@@ -344,5 +345,15 @@ enum IPSort {
         let a = IPAddress.bytes(lhs) ?? [], b = IPAddress.bytes(rhs) ?? []
         if a.count != b.count { return a.count < b.count }
         return a.lexicographicallyPrecedes(b)
+    }
+
+    /// Parses each address once instead of O(N log N) times during comparison.
+    static func sorted(_ addresses: some Collection<String>) -> [String] {
+        addresses.map { (address: $0, bytes: IPAddress.bytes($0) ?? []) }
+            .sorted { lhs, rhs in
+                if lhs.bytes.count != rhs.bytes.count { return lhs.bytes.count < rhs.bytes.count }
+                return lhs.bytes.lexicographicallyPrecedes(rhs.bytes)
+            }
+            .map(\.address)
     }
 }

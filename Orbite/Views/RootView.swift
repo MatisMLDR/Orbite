@@ -23,9 +23,11 @@ struct RootView: View {
         }
     }
 
+    private static let hiddenPanels = ProcessInfo.processInfo.environment["ORBITE_HIDE"] ?? ""
+
     private var content: some View {
         @Bindable var ui = model.ui
-        let hide = ProcessInfo.processInfo.environment["ORBITE_HIDE"] ?? ""
+        let hide = Self.hiddenPanels
         return NavigationSplitView(columnVisibility: $columns) {
             if hide.contains("sidebar") { Color.clear } else {
                 SidebarView()

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import ServiceManagement
@@ -35,11 +36,13 @@ final class HelperClient {
     @ObservationIgnored private var connection: NSXPCConnection?
     @ObservationIgnored private var sequence: UInt64 = 0
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var timerInterval: TimeInterval = 0
     @ObservationIgnored private var polling = false
     @ObservationIgnored private var versionChecked = false
     @ObservationIgnored private var restartAttempts = 0
     /// Counts DNS polls: the capture status (shown in Réglages only) is asked one time in ten.
     @ObservationIgnored private var pollCount = 0
+    @ObservationIgnored private var activeObserver: NSObjectProtocol?
 
     @ObservationIgnored private lazy var bundledVersion: String = {
         guard let url = Bundle.main.url(forAuxiliaryExecutable: "OrbiteHelper") else { return "" }
@@ -48,11 +51,31 @@ final class HelperClient {
 
     func start() {
         refreshStatus()
-        // Stays at 1 s: a flow takes its name when it is first seen, so DNS answers must be early.
-        let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        if activeObserver == nil {
+            activeObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshStatus() }
+            }
+        }
+    }
+
+    private func updateTimer() {
+        // Stays at 1 s while running: a flow takes its name when first seen, so DNS answers must arrive early.
+        // While awaiting approval in System Settings, poll every 3 s; when disabled, do not wake up at all.
+        let desired: TimeInterval = switch state {
+        case .running, .starting: 1
+        case .needsApproval: 3
+        case .notInstalled, .failed: 0
+        }
+        guard desired != timerInterval else { return }
+        timer?.invalidate()
+        timer = nil
+        timerInterval = desired
+        guard desired > 0 else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: desired, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.heartbeat() }
         }
-        timer.tolerance = 0.2
+        timer.tolerance = desired == 1 ? 0.2 : 1.0
         self.timer = timer
     }
 
@@ -102,6 +125,7 @@ final class HelperClient {
         @unknown default:
             state = .notInstalled
         }
+        updateTimer()
     }
 
     private func connect() {
@@ -127,7 +151,12 @@ final class HelperClient {
         connection?.invalidate()
         connection = nil
         polling = false
-        if service.status == .enabled { state = .starting }
+        switch service.status {
+        case .enabled: state = .starting
+        case .requiresApproval: state = .needsApproval
+        default: state = .notInstalled
+        }
+        updateTimer()
     }
 
     private func proxy() -> OrbiteHelperProtocol? {
@@ -158,19 +187,23 @@ final class HelperClient {
                     self.versionChecked = true
                     self.restartAttempts = 0
                     self.state = .running
+                    self.updateTimer()
                 }
             }
             return
         }
         let after = sequence
         helper.dnsMappings(after: after) { [weak self] data, latest in
-            let mappings = (try? PropertyListDecoder().decode([DNSMapping].self, from: data)) ?? []
+            let mappings = data.isEmpty ? [] : ((try? PropertyListDecoder().decode([DNSMapping].self, from: data)) ?? [])
             Task { @MainActor in
                 guard let self else { return }
                 self.polling = false
                 self.sequence = latest
-                if self.state != .running { self.state = .running }
-                self.onMappings(mappings)
+                if self.state != .running {
+                    self.state = .running
+                    self.updateTimer()
+                }
+                if !mappings.isEmpty { self.onMappings(mappings) }
             }
         }
         pollCount += 1

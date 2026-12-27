@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// The Mac: a white disc with a laptop, haloed in blue while data flows.
@@ -70,9 +71,28 @@ struct CityPill: View {
 }
 
 /// A place whose label would overlap: grey core in a white ring, blue when data flows.
+/// Pre-rendered once per state to avoid creating hundreds of individual Metal `.drawingGroup()` layers.
 struct SiteDot: View {
+    @Environment(\.displayScale) private var scale
     let active: Bool
     let dimmed: Bool
+
+    var body: some View {
+        Group {
+            if let sprite = SiteDotSprite.image(active: active, scale: scale) {
+                Image(nsImage: sprite)
+                    .frame(width: 26, height: 26)
+            } else {
+                SiteDotGlyph(active: active)
+            }
+        }
+        .opacity(dimmed ? 0.4 : 1)
+        .contentShape(Circle())
+    }
+}
+
+private struct SiteDotGlyph: View {
+    let active: Bool
 
     var body: some View {
         ZStack {
@@ -85,9 +105,22 @@ struct SiteDot: View {
                 .frame(width: 9, height: 9)
         }
         .frame(width: 26, height: 26)
-        .opacity(dimmed ? 0.4 : 1)
-        .contentShape(Circle())
-        .drawingGroup()
+    }
+}
+
+private enum SiteDotSprite {
+    private static var cache: [String: NSImage] = [:]
+
+    static func image(active: Bool, scale: CGFloat) -> NSImage? {
+        let clamped = max(1, scale)
+        let key = "\(active)|\(clamped)"
+        if let cached = cache[key] { return cached }
+        let renderer = ImageRenderer(content: SiteDotGlyph(active: active))
+        renderer.scale = clamped
+        guard let cgImage = renderer.cgImage else { return nil }
+        let image = NSImage(cgImage: cgImage, size: CGSize(width: 26, height: 26))
+        cache[key] = image
+        return image
     }
 }
 

@@ -3,40 +3,35 @@ import SwiftUI
 /// Overview: how much goes to trackers over the window, to whom, and which apps call them most.
 struct PrivacyOverviewSection: View {
     @Environment(AppModel.self) private var model
+    var visibleApps: [AppActivity]? = nil
 
     var body: some View {
-        let store = model.store
-        let window = store.window
-        let apps = store.apps.values.filter { $0.isVisible(in: window) }
-        let hosts = apps.flatMap { app in app.hosts.values.filter { $0.isVisible(in: window) } }
-        let summary = TrackerSummary.make(hosts.map { ($0.tracker, $0.window.total) })
-        let plaintext = hosts.filter(\.hasRiskyPlaintext)
-        let chattiest = apps.map { app in
-            (app: app, count: app.hosts.values.filter { $0.tracker != nil && $0.isVisible(in: window) }.count)
-        }
-        .filter { $0.count > 0 }
-        .sorted { ($0.count, $1.app.identity.name) > ($1.count, $0.app.identity.name) }
-
         InspectorSection("Privacy") {
+            let store = model.store
+            let window = store.window
+            let apps = visibleApps ?? store.apps.values.filter { $0.isVisible(in: window) }
+            // Single pass over visible apps and hosts (runs only while the section is expanded).
+            let analysis = analyze(apps: apps, window: window)
+
             VStack(alignment: .leading, spacing: 12) {
                 switch model.trackers.phase {
                 case .ready:
-                    if summary.trackerHosts == 0 {
+                    if analysis.summary.trackerHosts == 0 {
                         Text("No known tracker over this period.")
                             .font(.system(size: 12.5))
                             .foregroundStyle(.secondary)
                     } else {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(Format.percent(summary.share))
+                            Text(Format.percent(analysis.summary.share))
                                 .font(.system(size: 22, weight: .bold))
                                 .monospacedDigit()
-                            Text("of bytes to \(Format.plural(summary.trackerHosts, "tracking domain", "tracking domains"))")
+                            Text("of bytes to \(Format.plural(analysis.summary.trackerHosts, "tracking domain", "tracking domains"))")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                         }
-                        let top = Double(summary.owners.first?.bytes ?? 1)
+                        let top = Double(analysis.summary.owners.first?.bytes ?? 1)
                         VStack(alignment: .leading, spacing: 8) {
-                            ForEach(summary.owners.prefix(4), id: \.name) { owner in
+                            ForEach(analysis.summary.owners.prefix(4), id: \.name) { owner in
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack {
                                         Text(owner.name).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
@@ -50,10 +45,10 @@ struct PrivacyOverviewSection: View {
                                 }
                             }
                         }
-                        if !chattiest.isEmpty {
+                        if !analysis.chattiest.isEmpty {
                             InfoGrid {
                                 InfoRow("Most trackers") {
-                                    ValueList(values: chattiest.prefix(3).map { "\($0.app.identity.name) (\($0.count))" }, limit: 3)
+                                    ValueList(values: analysis.chattiest.prefix(3).map { "\($0.app.identity.name) (\($0.count))" }, limit: 3)
                                 }
                             }
                         }
@@ -69,14 +64,14 @@ struct PrivacyOverviewSection: View {
                     }
                 }
 
-                if !plaintext.isEmpty {
-                    let names = Set(plaintext.compactMap { store.apps[$0.appID]?.identity.name }).sorted()
+                if analysis.plaintextCount > 0 {
+                    let names = analysis.plaintextApps.sorted()
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "lock.open.fill")
                             .foregroundStyle(Theme.plaintext)
                             .font(.system(size: 12, weight: .semibold))
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(Format.plural(plaintext.count, "connection", "connections")) without encryption")
+                            Text("\(Format.plural(analysis.plaintextCount, "connection", "connections")) without encryption")
                                 .font(.system(size: 12.5, weight: .medium))
                             Text(names.prefix(4).joined(separator: ", ") + (names.count > 4 ? "…" : ""))
                                 .font(.system(size: 11.5))
@@ -87,14 +82,45 @@ struct PrivacyOverviewSection: View {
             }
         }
     }
+
+    private func analyze(apps: [AppActivity], window: TimeWindow) -> (summary: TrackerSummary, plaintextCount: Int,
+                                                                      plaintextApps: Set<String>,
+                                                                      chattiest: [(app: AppActivity, count: Int)]) {
+        var items: [(tracker: TrackerInfo?, bytes: UInt64)] = []
+        var plaintextCount = 0
+        var plaintextApps = Set<String>()
+        var chattiest: [(app: AppActivity, count: Int)] = []
+        for app in apps {
+            var trackerCount = 0
+            for host in app.hosts.values where host.isVisible(in: window) {
+                items.append((host.tracker, host.window.total))
+                if host.tracker != nil { trackerCount += 1 }
+                if host.hasRiskyPlaintext {
+                    plaintextCount += 1
+                    plaintextApps.insert(app.identity.name)
+                }
+            }
+            if trackerCount > 0 { chattiest.append((app, trackerCount)) }
+        }
+        chattiest.sort { ($0.count, $1.app.identity.name) > ($1.count, $0.app.identity.name) }
+        return (TrackerSummary.make(items), plaintextCount, plaintextApps, chattiest)
+    }
 }
 
 /// Overview: the apps that send the most over the window, with how much more they send than they receive.
 struct UploadersSection: View {
     @Environment(AppModel.self) private var model
+    var visibleApps: [AppActivity]? = nil
 
     var body: some View {
-        let apps = model.store.sortedApps(filter: .all, sort: .upload, search: "").filter { $0.window.bytesOut > 0 }
+        let apps: [AppActivity] = if let visibleApps {
+            visibleApps.filter { $0.window.bytesOut > 0 }.sorted { lhs, rhs in
+                if lhs.window.bytesOut != rhs.window.bytesOut { return lhs.window.bytesOut > rhs.window.bytesOut }
+                return lhs.identity.name.localizedCaseInsensitiveCompare(rhs.identity.name) == .orderedAscending
+            }
+        } else {
+            model.store.sortedApps(filter: .all, sort: .upload, search: "").filter { $0.window.bytesOut > 0 }
+        }
         if !apps.isEmpty {
             let top = Double(apps.first?.window.bytesOut ?? 1)
             InspectorSection("Who sends the most") {
@@ -178,25 +204,35 @@ struct AppPrivacySection: View {
     let app: AppActivity
 
     var body: some View {
-        let hosts = model.store.sortedHosts(of: app, search: "")
-        let summary = TrackerSummary.make(hosts.map { ($0.tracker, $0.window.total) })
-        let plaintext = hosts.filter(\.hasRiskyPlaintext)
-        if summary.trackerHosts > 0 || !plaintext.isEmpty {
+        let analysis = analyze()
+        if analysis.summary.trackerHosts > 0 || !analysis.plaintext.isEmpty {
             InspectorSection("Privacy") {
                 InfoGrid {
-                    if summary.trackerHosts > 0 {
-                        InfoRow("Trackers", "\(Format.plural(summary.trackerHosts, "domain", "domains")) · \(Format.bytes(summary.trackerBytes)) (\(Format.percent(summary.share)))")
-                        InfoRow("Owned by") { ValueList(values: summary.owners.map(\.name), limit: 3) }
+                    if analysis.summary.trackerHosts > 0 {
+                        InfoRow("Trackers", "\(Format.plural(analysis.summary.trackerHosts, "domain", "domains")) · \(Format.bytes(analysis.summary.trackerBytes)) (\(Format.percent(analysis.summary.share)))")
+                        InfoRow("Owned by") { ValueList(values: analysis.summary.owners.map(\.name), limit: 3) }
                     }
-                    if !plaintext.isEmpty {
+                    if !analysis.plaintext.isEmpty {
                         InfoRow("Clear text") {
-                            ValueList(values: plaintext.map { "\($0.label) (\($0.plaintext.sorted().map(\.label).joined(separator: ", ")))" },
+                            ValueList(values: analysis.plaintext.map { "\($0.label) (\($0.plaintext.sorted().map(\.label).joined(separator: ", ")))" },
                                       limit: 3)
                         }
                     }
                 }
             }
         }
+    }
+
+    private func analyze() -> (summary: TrackerSummary, plaintext: [HostActivity]) {
+        let window = model.store.window
+        var items: [(tracker: TrackerInfo?, bytes: UInt64)] = []
+        var plaintext: [HostActivity] = []
+        for host in app.hosts.values where host.isVisible(in: window) {
+            items.append((host.tracker, host.window.total))
+            if host.hasRiskyPlaintext { plaintext.append(host) }
+        }
+        plaintext.sort { ($0.window.total, $1.label) > ($1.window.total, $0.label) }
+        return (TrackerSummary.make(items), plaintext)
     }
 }
 

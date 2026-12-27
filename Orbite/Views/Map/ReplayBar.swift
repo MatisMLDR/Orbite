@@ -7,14 +7,11 @@ struct ReplayBar: View {
     /// Narrow map: a shorter scrubber and an icon for « Voir cette heure ».
     var compact = false
 
-    private static let barCount = 96
+    private static let barCount = ReplayController.scrubberBarCount
 
     var body: some View {
-        let timeline = replay.timeline
         let group = ReplayTimeline.slotCount / Self.barCount
-        let bins = (0..<Self.barCount).map { index in
-            timeline.global[(index * group)..<((index + 1) * group)].reduce(Traffic.zero, +)
-        }
+        let bins = replay.scrubberBins
         HStack(spacing: 14) {
             Button {
                 replay.toggle()

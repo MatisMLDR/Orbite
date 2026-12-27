@@ -15,8 +15,11 @@ final class NetworkLedgerStore {
     @ObservationIgnored private var day: (index: Int32, end: Int)?
     @ObservationIgnored private var lastPublish = 0
     @ObservationIgnored private var recentTotals: [UInt64] = []
+    @ObservationIgnored private var active = true
+    @ObservationIgnored private var dirty = false
+    @ObservationIgnored private var needsSave = false
 
-    static var file: URL { HistoryStore.directory.appendingPathComponent("networks.json") }
+    nonisolated static var file: URL { HistoryStore.directory.appendingPathComponent("networks.json") }
     static let quotaKey = "mobileQuotaGB"
     static let resetDayKey = "mobileResetDay"
 
@@ -51,8 +54,21 @@ final class NetworkLedgerStore {
             ledger.notePeak(Double(recentTotals.reduce(0, +)) / 10, for: identity.id, at: now)
         }
         if !store.lastSamplePlaintext.isEmpty { ledger.notePlaintext(store.lastSamplePlaintext, for: identity.id) }
-        if now - lastPublish >= 5 {
+        dirty = true
+        needsSave = true
+        if active, now - lastPublish >= 5 {
             lastPublish = now
+            dirty = false
+            revision += 1
+        }
+    }
+
+    func setActive(_ value: Bool) {
+        guard value != active else { return }
+        active = value
+        if active, dirty {
+            lastPublish = Int(Date().timeIntervalSince1970)
+            dirty = false
             revision += 1
         }
     }
@@ -96,24 +112,41 @@ final class NetworkLedgerStore {
 
     func setMobile(_ value: Bool?, for id: String) {
         ledger.setMobileOverride(value, for: id)
+        needsSave = true
         revision += 1
     }
 
     func setBaselines(router: Double?, internet: Double?, for id: String) {
         ledger.setBaselines(router: router, internet: internet, for: id)
+        needsSave = true
         revision += 1
     }
 
     func forget(_ id: String) {
         ledger.networks[id] = nil
+        needsSave = true
         revision += 1
     }
 
     // MARK: - Storage
 
-    func save() {
+    /// Prunes and returns a Sendable copy when the ledger changed since the last save, nil otherwise.
+    func snapshotForSave() -> NetworkLedger? {
+        guard needsSave else { return nil }
+        needsSave = false
         let now = Int(Date().timeIntervalSince1970)
         ledger.prune(now: now, today: dayIndex(for: now))
+        return ledger
+    }
+
+    func save() {
+        needsSave = false
+        let now = Int(Date().timeIntervalSince1970)
+        ledger.prune(now: now, today: dayIndex(for: now))
+        Self.write(ledger)
+    }
+
+    nonisolated static func write(_ ledger: NetworkLedger) {
         do {
             try FileManager.default.createDirectory(at: HistoryStore.directory, withIntermediateDirectories: true)
             try JSONEncoder().encode(ledger).write(to: Self.file, options: .atomic)
@@ -125,6 +158,7 @@ final class NetworkLedgerStore {
     func erase() {
         try? FileManager.default.removeItem(at: Self.file)
         ledger = NetworkLedger()
+        needsSave = false
         revision += 1
     }
 }

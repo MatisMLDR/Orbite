@@ -64,6 +64,8 @@ nonisolated final class MMDB: @unchecked Sendable {
         guard let mapped = mmap(nil, size, PROT_READ, MAP_PRIVATE, fd, 0), mapped != MAP_FAILED else {
             throw OpenError(message: String(localized: "mmap failed"))
         }
+        // Binary-tree IP lookups are random: disable kernel sequential read-ahead to keep resident pages small.
+        _ = madvise(mapped, size, MADV_RANDOM)
         let pointer = UnsafeRawPointer(mapped)
         base = pointer
         length = size

@@ -5,6 +5,8 @@ import Observation
 @Observable
 final class ReplayController {
     let timeline: ReplayTimeline
+    /// Pre-aggregated 96-bar scrubber histogram so `ReplayBar` never recomputes it on every slot step.
+    let scrubberBins: [Traffic]
     /// The slot on screen; changes about five times a second at 1×, which is when the map is rebuilt.
     private(set) var slot = 0
     private(set) var playing = false
@@ -14,9 +16,14 @@ final class ReplayController {
     @ObservationIgnored private var task: Task<Void, Never>?
 
     static let secondsAtNormalSpeed = 60.0
+    static let scrubberBarCount = 96
 
     init(timeline: ReplayTimeline) {
         self.timeline = timeline
+        let group = ReplayTimeline.slotCount / Self.scrubberBarCount
+        scrubberBins = (0..<Self.scrubberBarCount).map { index in
+            timeline.global[(index * group)..<((index + 1) * group)].reduce(Traffic.zero, +)
+        }
         // Start where something happened, not on an empty night.
         let first = timeline.global.firstIndex { !$0.isZero } ?? 0
         position = Double(max(0, first - ReplayTimeline.trail))

@@ -20,7 +20,7 @@ final class HostnameResolver {
             let address = IPAddress.normalize(mapping.address) ?? mapping.address
             dns[address] = mapping.hostname
         }
-        if dns.count > 150_000 { dns.removeAll(keepingCapacity: true) }
+        if dns.count > 50_000 { dns.removeAll(keepingCapacity: true) }
         dnsCount = dns.count
     }
 
@@ -32,6 +32,7 @@ final class HostnameResolver {
         Task.detached(priority: .utility) {
             let name = Self.lookup(address) ?? ""
             await MainActor.run {
+                if self.reverse.count > 4_000 { self.reverse.removeAll(keepingCapacity: true) }
                 self.reverse[address] = name
                 self.pending.remove(address)
                 self.revision += 1

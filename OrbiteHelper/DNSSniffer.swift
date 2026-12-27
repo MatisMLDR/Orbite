@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Network
 import os
 
 private let log = Logger(subsystem: HelperConstants.helperIdentifier, category: "dns")
@@ -16,22 +17,32 @@ final class DNSSniffer: @unchecked Sendable {
     private var lastError: String?
     private let maxEntries = 50_000
     private let maxJournal = 20_000
+    private let rescanQueue = DispatchQueue(label: "app.matis.Orbite.Helper.interfaces", qos: .utility)
+    private var monitor: NWPathMonitor?
 
     func start() {
-        rescan()
-        Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.rescan() }
+        rescanQueue.async { [weak self] in self?.rescan() }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            self?.rescan()
+        }
+        monitor.start(queue: rescanQueue)
+        self.monitor = monitor
     }
 
     /// Mappings after `after`. Sequence 0 (a new client) or a gap gets the whole table.
     func mappings(after: UInt64) -> ([DNSMapping], UInt64) {
         lock.lock(); defer { lock.unlock() }
+        if after > 0 && after >= sequence { return ([], sequence) }
         let oldest = journal.first?.sequence ?? sequence + 1
         if after == 0 || after + 1 < oldest {
             let all = latest.map { DNSMapping(address: $0.key, hostname: $0.value.hostname, seenAt: $0.value.logged) }
             return (all, sequence)
         }
-        let fresh = journal.drop { $0.sequence <= after }.map(\.mapping)
-        return (Array(fresh), sequence)
+        // `journal` holds strictly consecutive sequence numbers starting at `oldest`.
+        let skip = Int(after - oldest + 1)
+        let start = min(max(skip, 0), journal.count)
+        return (journal[start...].map(\.mapping), sequence)
     }
 
     func status() -> ([String], String?) {
@@ -54,7 +65,8 @@ final class DNSSniffer: @unchecked Sendable {
             sequence += 1
             journal.append((sequence, DNSMapping(address: answer.address, hostname: answer.hostname, seenAt: now)))
         }
-        if journal.count > maxJournal { journal.removeFirst(journal.count - maxJournal) }
+        // Trim in batches to amortize Array.removeFirst shifting cost.
+        if journal.count > maxJournal + 2_000 { journal.removeFirst(journal.count - maxJournal) }
         if latest.count > maxEntries {
             let excess = latest.sorted { $0.value.logged < $1.value.logged }.prefix(latest.count - maxEntries + 5_000)
             for entry in excess { latest[entry.key] = nil }
@@ -77,7 +89,12 @@ final class DNSSniffer: @unchecked Sendable {
             lock.lock(); let exists = captures[name] != nil; lock.unlock()
             if exists { continue }
             do {
-                let capture = try Capture(interface: name) { [weak self] answers in self?.record(answers) }
+                let capture = try Capture(
+                    interface: name,
+                    onAnswers: { [weak self] answers in self?.record(answers) },
+                    onUnexpectedExit: { [weak self] in
+                        self?.rescanQueue.asyncAfter(deadline: .now() + 3) { self?.rescan() }
+                    })
                 lock.lock(); captures[name] = capture; lastError = nil; lock.unlock()
                 log.info("capturing DNS on \(name, privacy: .public)")
             } catch {
@@ -148,25 +165,30 @@ private struct CaptureError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-/// One libpcap handle read on its own thread.
+/// One libpcap handle read on its own thread, sleeping in `poll()` until a DNS packet arrives.
 private final class Capture: @unchecked Sendable {
     let interface: String
     private let handle: OpaquePointer
     private let linkType: Int32
+    private let selectableFD: Int32
+    private let wakeRead: Int32
+    private let wakeWrite: OSAllocatedUnfairLock<Int32>
     private let stopped = OSAllocatedUnfairLock(initialState: false)
     private let finished = OSAllocatedUnfairLock(initialState: false)
 
     var isRunning: Bool { !finished.withLock { $0 } }
 
-    init(interface: String, onAnswers: @escaping @Sendable ([DNSMessage.Answer]) -> Void) throws {
+    init(interface: String, onAnswers: @escaping @Sendable ([DNSMessage.Answer]) -> Void,
+         onUnexpectedExit: @escaping @Sendable () -> Void) throws {
         self.interface = interface
         var errorBuffer = [CChar](repeating: 0, count: Int(PCAP_ERRBUF_SIZE))
         guard let handle = pcap_create(interface, &errorBuffer) else {
             throw CaptureError(message: String(decoding: errorBuffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
         }
-        pcap_set_snaplen(handle, 65_535)
+        // DNS UDP responses (even EDNS0) stay within 4 KiB; avoids oversized BPF kernel buffers.
+        pcap_set_snaplen(handle, 4_096)
         pcap_set_promisc(handle, 0)
-        pcap_set_timeout(handle, 250)
+        pcap_set_timeout(handle, 1_000)
         pcap_set_immediate_mode(handle, 1)
         guard pcap_activate(handle) >= 0 else {
             let message = String(cString: pcap_geterr(handle))
@@ -186,26 +208,51 @@ private final class Capture: @unchecked Sendable {
         self.handle = handle
         self.linkType = pcap_datalink(handle)
 
-        let thread = Thread { [self] in self.run(onAnswers) }
+        var pipeFDs: [Int32] = [-1, -1]
+        let fd = pcap_get_selectable_fd(handle)
+        if fd >= 0, pcap_setnonblock(handle, 1, &errorBuffer) == 0, pipe(&pipeFDs) == 0 {
+            self.selectableFD = fd
+            self.wakeRead = pipeFDs[0]
+            self.wakeWrite = OSAllocatedUnfairLock(initialState: pipeFDs[1])
+        } else {
+            self.selectableFD = -1
+            self.wakeRead = -1
+            self.wakeWrite = OSAllocatedUnfairLock(initialState: -1)
+        }
+
+        let thread = Thread { [self] in self.run(onAnswers, onUnexpectedExit: onUnexpectedExit) }
         thread.name = "dns-\(interface)"
         thread.qualityOfService = .utility
         thread.start()
     }
 
-    func stop() { stopped.withLock { $0 = true } }
+    func stop() {
+        stopped.withLock { $0 = true }
+        let writeFD = wakeWrite.withLock { fd -> Int32 in
+            let current = fd
+            fd = -1
+            return current
+        }
+        if writeFD >= 0 {
+            var byte: UInt8 = 1
+            _ = write(writeFD, &byte, 1)
+            close(writeFD)
+        } else {
+            pcap_breakloop(handle)
+        }
+    }
 
-    private func run(_ onAnswers: @escaping @Sendable ([DNSMessage.Answer]) -> Void) {
+    private func run(_ onAnswers: @escaping @Sendable ([DNSMessage.Answer]) -> Void,
+                     onUnexpectedExit: @escaping @Sendable () -> Void) {
         var header: UnsafeMutablePointer<pcap_pkthdr>?
         var data: UnsafePointer<UInt8>?
         var tracker = DNSQueryTracker()
         var localAddresses = DNSSniffer.localAddresses(of: interface)
         var addressesRead = ProcessInfo.processInfo.systemUptime
-        while !stopped.withLock({ $0 }) {
-            let status = pcap_next_ex(handle, &header, &data)
-            if status == 0 { continue } // timeout
-            guard status == 1, let header, let data else { break } // interface gone or error
+
+        func handlePacket(_ header: UnsafeMutablePointer<pcap_pkthdr>, _ data: UnsafePointer<UInt8>) {
             let frame = UnsafeRawBufferPointer(start: data, count: Int(header.pointee.caplen))
-            guard let datagram = PacketDecoder.udpDatagram(linkType: linkType, frame: frame) else { continue }
+            guard let datagram = PacketDecoder.udpDatagram(linkType: linkType, frame: frame) else { return }
             let now = ProcessInfo.processInfo.systemUptime
             if now - addressesRead > 10 { // DHCP renewals, new IPv6 privacy addresses
                 localAddresses = DNSSniffer.localAddresses(of: interface)
@@ -214,7 +261,54 @@ private final class Capture: @unchecked Sendable {
             let answers = tracker.handle(datagram, localAddresses: localAddresses, now: now)
             if !answers.isEmpty { onAnswers(answers) }
         }
+
+        if selectableFD >= 0, wakeRead >= 0 {
+            var fds = [
+                pollfd(fd: selectableFD, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: wakeRead, events: Int16(POLLIN), revents: 0),
+            ]
+            while !stopped.withLock({ $0 }) {
+                fds[0].revents = 0
+                fds[1].revents = 0
+                let ready = poll(&fds, 2, -1)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if fds[1].revents != 0 || stopped.withLock({ $0 }) { break }
+                if fds[0].revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 { break }
+                if fds[0].revents & Int16(POLLIN) != 0 {
+                    var failed = false
+                    while !stopped.withLock({ $0 }) {
+                        let status = pcap_next_ex(handle, &header, &data)
+                        if status == 0 { break }
+                        guard status == 1, let header, let data else {
+                            failed = true
+                            break
+                        }
+                        handlePacket(header, data)
+                    }
+                    if failed { break }
+                }
+            }
+        } else {
+            while !stopped.withLock({ $0 }) {
+                let status = pcap_next_ex(handle, &header, &data)
+                if status == 0 { continue }
+                guard status == 1, let header, let data else { break }
+                handlePacket(header, data)
+            }
+        }
+
+        if wakeRead >= 0 { close(wakeRead) }
+        let remainingWrite = wakeWrite.withLock { fd -> Int32 in
+            let current = fd
+            fd = -1
+            return current
+        }
+        if remainingWrite >= 0 { close(remainingWrite) }
         pcap_close(handle)
         finished.withLock { $0 = true }
+        if !stopped.withLock({ $0 }) { onUnexpectedExit() }
     }
 }

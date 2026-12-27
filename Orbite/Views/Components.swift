@@ -163,38 +163,38 @@ struct MirrorHistogram: View {
     @State private var hovered: Int?
 
     var body: some View {
-        GeometryReader { geometry in
-            let count = max(bins.count, 1)
-            let gap: CGFloat = count > 36 ? 2.5 : 3.5
-            let width = max(2, (geometry.size.width - gap * CGFloat(count - 1)) / CGFloat(count))
-            let scale = max(bins.map { max($0.bytesIn, $0.bytesOut) }.max() ?? 0, 1)
-            let half = geometry.size.height / 2 - 1
+        let canvas = HistogramCanvas(bins: bins, highlight: highlight, hovered: showsTooltip ? hovered : nil)
+            .equatable()
+        if showsTooltip {
+            GeometryReader { geometry in
+                let count = max(bins.count, 1)
+                let gap: CGFloat = count > 36 ? 2.5 : 3.5
+                let width = max(2, (geometry.size.width - gap * CGFloat(count - 1)) / CGFloat(count))
+                let totalWidth = CGFloat(count) * width + CGFloat(max(count - 1, 0)) * gap
+                let startX = (geometry.size.width - totalWidth) / 2
 
-            HStack(alignment: .center, spacing: gap) {
-                ForEach(Array(bins.enumerated()), id: \.offset) { index, bin in
-                    let focus = highlight?[safe: index]
-                    Bar(value: bin, focus: focus, faded: highlight != nil, scale: scale, half: half,
-                        width: width, isHovered: hovered == index)
-                }
+                canvas
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let point):
+                            let index = Int(floor((point.x - startX) / (width + gap)))
+                            let next = (0..<count).contains(index) ? index : nil
+                            if next != hovered { hovered = next }
+                        case .ended:
+                            if hovered != nil { hovered = nil }
+                        }
+                    }
+                    .overlay(alignment: .top) {
+                        if let hovered, let bin = bins[safe: hovered] {
+                            tooltip(index: hovered, bin: highlight?[safe: hovered] ?? bin)
+                                .offset(y: -6)
+                                .allowsHitTesting(false)
+                        }
+                    }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onContinuousHover { phase in
-                switch phase {
-                case .active(let point):
-                    let index = Int(point.x / (width + gap))
-                    hovered = (0..<count).contains(index) ? index : nil
-                case .ended:
-                    hovered = nil
-                }
-            }
-            .overlay(alignment: .top) {
-                if showsTooltip, let hovered, let bin = bins[safe: hovered] {
-                    tooltip(index: hovered, bin: highlight?[safe: hovered] ?? bin)
-                        .offset(y: -6)
-                        .allowsHitTesting(false)
-                }
-            }
+        } else {
+            canvas
         }
     }
 
@@ -214,43 +214,58 @@ struct MirrorHistogram: View {
         .glassEffect(.regular, in: .capsule)
     }
 
-    private struct Bar: View {
-        let value: Traffic
-        let focus: Traffic?
-        let faded: Bool
-        let scale: UInt64
-        let half: CGFloat
-        let width: CGFloat
-        let isHovered: Bool
+    private struct HistogramCanvas: View, Equatable {
+        let bins: [Traffic]
+        let highlight: [Traffic]?
+        let hovered: Int?
 
         var body: some View {
-            VStack(spacing: 2) {
-                ZStack(alignment: .bottom) {
-                    Color.clear
-                    segment(value.bytesOut, Theme.upload.opacity(faded ? 0.28 : 1), top: true)
-                    if let focus { segment(focus.bytesOut, Theme.upload, top: true) }
+            Canvas { context, size in
+                let count = max(bins.count, 1)
+                let gap: CGFloat = count > 36 ? 2.5 : 3.5
+                let width = max(2, (size.width - gap * CGFloat(count - 1)) / CGFloat(count))
+                let totalWidth = CGFloat(count) * width + CGFloat(max(count - 1, 0)) * gap
+                let startX = (size.width - totalWidth) / 2
+                var maxBytes: UInt64 = 1
+                for bin in bins {
+                    if bin.bytesIn > maxBytes { maxBytes = bin.bytesIn }
+                    if bin.bytesOut > maxBytes { maxBytes = bin.bytesOut }
                 }
-                .frame(height: half)
-                ZStack(alignment: .top) {
-                    Color.clear
-                    segment(value.bytesIn, Theme.download.opacity(faded ? 0.28 : 1), top: false)
-                    if let focus { segment(focus.bytesIn, Theme.download, top: false) }
-                }
-                .frame(height: half)
-            }
-            .frame(width: width)
-            .background(Capsule().fill(Theme.track.opacity(isHovered ? 2.4 : 1)))
-        }
+                let scale = Double(maxBytes)
+                let half = max(0, size.height / 2 - 1)
+                let faded = highlight != nil
+                let upBase = Theme.upload.opacity(faded ? 0.28 : 1)
+                let downBase = Theme.download.opacity(faded ? 0.28 : 1)
+                let topRadii = RectangleCornerRadii(topLeading: width / 2, bottomLeading: 1.5,
+                                                    bottomTrailing: 1.5, topTrailing: width / 2)
+                let bottomRadii = RectangleCornerRadii(topLeading: 1.5, bottomLeading: width / 2,
+                                                       bottomTrailing: width / 2, topTrailing: 1.5)
+                let trackRadius = width / 2
 
-        @ViewBuilder
-        private func segment(_ bytes: UInt64, _ color: Color, top: Bool) -> some View {
-            let fraction = bytes == 0 ? 0 : max(0.04, sqrt(Double(bytes) / Double(scale)))
-            UnevenRoundedRectangle(cornerRadii: top
-                                   ? .init(topLeading: width / 2, bottomLeading: 1.5, bottomTrailing: 1.5, topTrailing: width / 2)
-                                   : .init(topLeading: 1.5, bottomLeading: width / 2, bottomTrailing: width / 2, topTrailing: 1.5),
-                                   style: .continuous)
-                .fill(color)
-                .frame(height: bytes == 0 ? 0 : max(2, half * fraction))
+                func drawSegment(_ bytes: UInt64, x: CGFloat, color: Color, top: Bool) {
+                    guard bytes > 0, half > 0 else { return }
+                    let fraction = max(0.04, sqrt(Double(bytes) / scale))
+                    let height = min(half, max(2, half * fraction))
+                    let y = top ? (half - height) : (half + 2)
+                    let rect = CGRect(x: x, y: y, width: width, height: height)
+                    let shape = UnevenRoundedRectangle(cornerRadii: top ? topRadii : bottomRadii, style: .continuous)
+                    context.fill(shape.path(in: rect), with: .color(color))
+                }
+
+                for (index, bin) in bins.enumerated() {
+                    let x = startX + CGFloat(index) * (width + gap)
+                    let trackRect = CGRect(x: x, y: 0, width: width, height: size.height)
+                    let trackColor = Theme.track.opacity(hovered == index ? 2.4 : 1)
+                    context.fill(Path(roundedRect: trackRect, cornerRadius: trackRadius, style: .continuous),
+                                 with: .color(trackColor))
+                    drawSegment(bin.bytesOut, x: x, color: upBase, top: true)
+                    drawSegment(bin.bytesIn, x: x, color: downBase, top: false)
+                    if let focus = highlight?[safe: index] {
+                        drawSegment(focus.bytesOut, x: x, color: Theme.upload, top: true)
+                        drawSegment(focus.bytesIn, x: x, color: Theme.download, top: false)
+                    }
+                }
+            }
         }
     }
 }
@@ -292,16 +307,17 @@ struct RateSparkline: View {
 }
 
 /// Collapsible inspector section with a soft header bar; open state remembered per title.
+/// Content is built lazily so collapsed sections do no work.
 struct InspectorSection<Content: View>: View {
     let title: String
     @AppStorage private var expanded: Bool
-    @ViewBuilder let content: Content
+    private let content: () -> Content
 
-    init(_ title: LocalizedStringResource, defaultExpanded: Bool = true, @ViewBuilder content: () -> Content) {
+    init(_ title: LocalizedStringResource, defaultExpanded: Bool = true, @ViewBuilder content: @escaping () -> Content) {
         let title = String(localized: title)
         self.title = title
         _expanded = AppStorage(wrappedValue: defaultExpanded, "section.\(title)")
-        self.content = content()
+        self.content = content
     }
 
     var body: some View {
@@ -326,7 +342,7 @@ struct InspectorSection<Content: View>: View {
             .buttonStyle(.plain)
 
             if expanded {
-                content
+                content()
                     .padding(.horizontal, 4)
                     .transition(.opacity)
             }

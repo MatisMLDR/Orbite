@@ -70,7 +70,12 @@ final class AppResolver {
     /// System locations that hold real apps (App Store, Safari, Music…).
     static let systemAppPrefixes = ["/System/Applications/", "/System/Cryptexes/App/System/Applications/"]
 
-    @ObservationIgnored private var cache: [String: ResolvedProcess] = [:]
+    private struct ProcessKey: Hashable {
+        var pid: Int32
+        var name: String
+    }
+
+    @ObservationIgnored private var cache: [ProcessKey: ResolvedProcess] = [:]
     @ObservationIgnored private var icons: [String: NSImage] = [:]
     @ObservationIgnored private var signatures: [String: CodeSignature?] = [:]
     @ObservationIgnored private var pendingSignatures: Set<String> = []
@@ -83,7 +88,7 @@ final class AppResolver {
     #endif
 
     func resolve(pid: Int32, name: String) -> ResolvedProcess {
-        let key = "\(pid)|\(name)"
+        let key = ProcessKey(pid: pid, name: name)
         if let cached = cache[key] { return cached }
         let resolved = compute(pid: pid, name: name)
         if cache.count > 4000 { cache.removeAll(keepingCapacity: true) }
@@ -158,6 +163,7 @@ final class AppResolver {
         if let cached = bundleNames[path] { return cached }
         var name = FileManager.default.displayName(atPath: path)
         if name.hasSuffix(".app") { name.removeLast(4) }
+        if bundleNames.count > 500 { bundleNames.removeAll(keepingCapacity: true) }
         bundleNames[path] = name
         return name
     }
@@ -165,27 +171,46 @@ final class AppResolver {
     // MARK: - Icons and signatures
 
     func icon(for identity: AppIdentity) -> NSImage {
-        if let cached = icons[identity.id] { return cached }
-        let image: NSImage
-        switch identity.kind {
-        case .app:
-            image = NSWorkspace.shared.icon(forFile: identity.bundlePath ?? "/Applications")
-        case .system:
-            image = NSWorkspace.shared.icon(forFile: "/System/Library/CoreServices/Finder.app")
-        case .tool:
-            image = NSWorkspace.shared.icon(forFile: identity.executablePath ?? "/bin/sh")
+        let target: String = switch identity.kind {
+        case .app: identity.bundlePath ?? "/Applications"
+        case .system: "/System/Library/CoreServices/Finder.app"
+        case .tool: identity.executablePath ?? "/bin/sh"
         }
-        icons[identity.id] = image
-        return image
+        return cachedIcon(forFile: target)
     }
 
     func processIcon(path: String) -> NSImage {
-        let key = "process:\(path)"
-        if let cached = icons[key] { return cached }
         let target = Self.outermostBundle(path) ?? (path.isEmpty ? "/bin/sh" : path)
-        let image = NSWorkspace.shared.icon(forFile: target)
-        icons[key] = image
+        return cachedIcon(forFile: target)
+    }
+
+    private func cachedIcon(forFile path: String) -> NSImage {
+        if let cached = icons[path] { return cached }
+        let image = Self.compactIcon(forFile: path)
+        if icons.count > 300 { icons.removeAll(keepingCapacity: true) }
+        icons[path] = image
         return image
+    }
+
+    /// Rasterizes the file icon once at 64 pt @2x (largest display size in the app is 54 pt) instead of
+    /// retaining multi-representation 1024×1024 .icns images in memory for every app.
+    private static func compactIcon(forFile path: String) -> NSImage {
+        let source = NSWorkspace.shared.icon(forFile: path)
+        let pointSize: CGFloat = 64
+        let pixels = 128
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return source
+        }
+        context.interpolationQuality = .high
+        context.scaleBy(x: 2, y: 2)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        source.draw(in: NSRect(x: 0, y: 0, width: pointSize, height: pointSize), from: .zero, operation: .copy, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        guard let image = context.makeImage() else { return source }
+        return NSImage(cgImage: image, size: NSSize(width: pointSize, height: pointSize))
     }
 
     /// Cached signature, or nil while it is checked: checking hashes the executable, so it runs off the main thread.
@@ -197,6 +222,7 @@ final class AppResolver {
         Task.detached(priority: .utility) {
             let value = Self.readSignature(path: path)
             await MainActor.run {
+                if self.signatures.count > 500 { self.signatures.removeAll(keepingCapacity: true) }
                 self.signatures[path] = value
                 self.pendingSignatures.remove(path)
                 self.signatureRevision += 1

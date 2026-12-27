@@ -26,6 +26,22 @@ final class SearchIndexTests: XCTestCase {
         let items = [item("B"), item("A")]
         XCTAssertEqual(SearchIndex.rank("  ", in: items).map(\.title), ["B", "A"])
     }
+
+    func testPreparedIndexMatchesDirectRank() {
+        let items = [
+            item("Spotify", weight: 50),
+            item("Apple Music", weight: 100),
+            item("Musique Store", weight: 10),
+            item("Préférences Système", weight: 20),
+            item("Paris", kind: .place, weight: 80, keywords: ["France"]),
+            item("tiktok.com", kind: .domain, weight: 10),
+            item("tiktokcdn.com", kind: .domain, weight: 500),
+        ]
+        let prepared = SearchIndex.Prepared(items)
+        for query in ["", "  ", "mus", "PREFE", "france", "tiktok", "tik", "nomatch"] {
+            XCTAssertEqual(prepared.rank(query).map(\.id), SearchIndex.rank(query, in: items).map(\.id), query)
+        }
+    }
 }
 
 final class ExporterTests: XCTestCase {
@@ -40,6 +56,12 @@ final class ExporterTests: XCTestCase {
         XCTAssertEqual(objects?.first?["app"] as? String, "Safari")
         XCTAssertEqual(objects?.first?["bytes_in"] as? Int, 12)
         XCTAssertNil(objects?.first?["tracker_owner"])
+    }
+
+    func testISOFormatting() {
+        XCTAssertEqual(Exporter.iso(nil), "")
+        XCTAssertEqual(Exporter.iso(0), "1970-01-01T00:00:00Z")
+        XCTAssertEqual(Exporter.iso(1_700_000_000), "2023-11-14T22:13:20Z")
     }
 }
 

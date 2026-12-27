@@ -15,7 +15,7 @@ nonisolated struct CurrentRateIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         guard let model = AppModel.current else { throw OrbiteIntentError.notReady }
-        let rate = model.store.totalRate
+        let rate = model.store.currentRate
         let text = "↑ \(Format.rate(rate.outPerSecond)) · ↓ \(Format.rate(rate.inPerSecond))"
         return .result(value: text, dialog: IntentDialog(stringLiteral: text))
     }

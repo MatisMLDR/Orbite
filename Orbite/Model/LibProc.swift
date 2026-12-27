@@ -1,9 +1,11 @@
 import Darwin
 import Foundation
+import os
 
 /// libproc and sysctl reads. Paths of other users' processes (root daemons) stay readable;
 /// most other details do not.
 nonisolated enum LibProc {
+    private static let userCache = OSAllocatedUnfairLock<[uid_t: String]>(initialState: [:])
     static func path(of pid: pid_t) -> String {
         guard pid > 0 else { return "" }
         var buffer = [CChar](repeating: 0, count: 4096)
@@ -39,7 +41,14 @@ nonisolated enum LibProc {
     }
 
     static func userName(of uid: uid_t) -> String {
-        guard let entry = getpwuid(uid), let name = entry.pointee.pw_name else { return "\(uid)" }
-        return String(cString: name)
+        if let cached = userCache.withLock({ $0[uid] }) { return cached }
+        let name: String
+        if let entry = getpwuid(uid), let ptr = entry.pointee.pw_name {
+            name = String(cString: ptr)
+        } else {
+            name = "\(uid)"
+        }
+        userCache.withLock { $0[uid] = name }
+        return name
     }
 }

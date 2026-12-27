@@ -1,19 +1,53 @@
 import Darwin
 import Foundation
+import os
 
 /// Formatting of sizes, rates, ports and places, in the app's language (« 1,76 Mo », « 1.76 MB »).
 nonisolated enum Format {
-    /// The language Orbite shows (English or French) with the Mac's region, for numbers and dates.
-    nonisolated(unsafe) static var locale: Locale = {
+    private struct PortKey: Hashable {
+        var port: Int
+        var transport: TransportKind
+    }
+
+    private static let frenchUnits = ["o", "Ko", "Mo", "Go", "To", "Po"]
+    private static let englishUnits = ["B", "KB", "MB", "GB", "TB", "PB"]
+    private static let compactUnits = ["", "K", "M", "G", "T", "P"]
+
+    private static let initialLocale: Locale = {
         let language = Bundle.main.preferredLocalizations.first ?? "en"
         return Locale(identifier: Locale.current.region.map { "\(language)_\($0.identifier)" } ?? language)
     }()
 
-    static var isFrench: Bool { locale.language.languageCode == .french }
-
-    private static var units: [String] {
-        isFrench ? ["o", "Ko", "Mo", "Go", "To", "Po"] : ["B", "KB", "MB", "GB", "TB", "PB"]
+    /// The language Orbite shows (English or French) with the Mac's region, for numbers and dates.
+    nonisolated(unsafe) static var locale: Locale = initialLocale {
+        didSet { refreshLocaleCache() }
     }
+
+    nonisolated(unsafe) private static var _isFrench: Bool = initialLocale.language.languageCode == .french
+    nonisolated(unsafe) private static var _units: [String] = _isFrench ? frenchUnits : englishUnits
+    nonisolated(unsafe) private static var _decimalSeparator: String = initialLocale.decimalSeparator ?? "."
+
+    private static let countFormatter = OSAllocatedUnfairLock<NumberFormatter>(initialState: {
+        let formatter = NumberFormatter()
+        formatter.locale = initialLocale
+        formatter.numberStyle = .decimal
+        return formatter
+    }())
+
+    private static let portCache = OSAllocatedUnfairLock<[PortKey: String]>(initialState: [:])
+
+    private static func refreshLocaleCache() {
+        let current = locale
+        let french = current.language.languageCode == .french
+        _isFrench = french
+        _units = french ? frenchUnits : englishUnits
+        _decimalSeparator = current.decimalSeparator ?? "."
+        countFormatter.withLock { $0.locale = current }
+    }
+
+    static var isFrench: Bool { _isFrench }
+
+    private static var units: [String] { _units }
 
     /// Three significant digits: « 512 o », « 1,76 Mo », « 49,7 Mo », « 412 Mo ».
     static func bytes(_ value: UInt64) -> String {
@@ -47,12 +81,13 @@ nonisolated enum Format {
     static func compactRate(_ bytesPerSecond: Double) -> String {
         let (scaled, unit) = scale(bytesPerSecond)
         if unit == 0 { return "\(Int(scaled.rounded()))" }
-        return "\(decimal(scaled)) \(["", "K", "M", "G", "T", "P"][unit])"
+        return "\(decimal(scaled)) \(compactUnits[unit])"
     }
 
     /// Fixed digits with the region's decimal separator.
     static func decimal(_ value: Double, digits: Int) -> String {
-        String(format: "%.\(digits)f", value).replacingOccurrences(of: ".", with: locale.decimalSeparator ?? ".")
+        let raw = String(format: "%.\(digits)f", value)
+        return _decimalSeparator == "." ? raw : raw.replacingOccurrences(of: ".", with: _decimalSeparator)
     }
 
     private static func decimal(_ value: Double) -> String {
@@ -60,10 +95,7 @@ nonisolated enum Format {
     }
 
     static func count(_ value: Int) -> String {
-        let formatter = NumberFormatter()
-        formatter.locale = locale
-        formatter.numberStyle = .decimal
-        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+        countFormatter.withLock { $0.string(from: NSNumber(value: value)) } ?? "\(value)"
     }
 
     /// « 3 connexions », « 1 connection »: French counts 0 and 1 as singular, English only 1.
@@ -74,12 +106,24 @@ nonisolated enum Format {
 
     /// « https (443) », « quic (443) », « 5223 ».
     static func port(_ port: Int, transport: TransportKind) -> String {
-        if transport == .quic { return "quic (\(port))" }
-        let proto = transport == .udp ? "udp" : "tcp"
-        guard let entry = getservbyport(Int32(UInt16(port).bigEndian), proto), let name = entry.pointee.s_name else {
-            return "\(port)"
+        let key = PortKey(port: port, transport: transport)
+        if let cached = portCache.withLock({ $0[key] }) { return cached }
+        let label: String
+        if transport == .quic {
+            label = "quic (\(port))"
+        } else {
+            let proto = transport == .udp ? "udp" : "tcp"
+            if let entry = getservbyport(Int32(UInt16(port).bigEndian), proto), let name = entry.pointee.s_name {
+                label = "\(String(cString: name)) (\(port))"
+            } else {
+                label = "\(port)"
+            }
         }
-        return "\(String(cString: name)) (\(port))"
+        portCache.withLock { cache in
+            if cache.count > 4_096 { cache.removeAll(keepingCapacity: true) }
+            cache[key] = label
+        }
+        return label
     }
 
     /// Regional indicator emoji for an ISO country code.

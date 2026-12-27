@@ -250,6 +250,10 @@ final class TrafficTests: XCTestCase {
         XCTAssertEqual(Format.plural(1, "place", "places"), "1 place")
         XCTAssertEqual(Format.port(443, transport: .quic), "quic (443)")
         XCTAssertEqual(Format.port(443, transport: .tcp), "https (443)")
+        XCTAssertEqual(Format.port(443, transport: .tcp), "https (443)")
+        XCTAssertEqual(Format.count(12_345), "12,345")
+        Format.locale = Locale(identifier: "fr_FR")
+        XCTAssertEqual(Format.count(12_345), "12\u{202F}345")
         XCTAssertEqual(Format.flag("fr"), "🇫🇷")
     }
 }
@@ -497,6 +501,119 @@ final class GeoTests: XCTestCase {
             .interpolated(to: GlobeCamera(latitude: 0, longitude: -170, radius: 400), 0.5)
         XCTAssertEqual(abs(flight.longitude), 180, accuracy: 1e-9)
         XCTAssertEqual(flight.radius, 200, accuracy: 1e-9)
+    }
+
+    // MARK: Globe close-ups
+
+    /// Cameras all over the Earth, at every zoom, in small and large windows, one with the globe pushed aside.
+    private var closeUps: [(camera: GlobeCamera, size: CGSize, shift: CGFloat, scale: Double, closeUp: GlobeCloseUp)] {
+        var all: [(camera: GlobeCamera, size: CGSize, shift: CGFloat, scale: Double, closeUp: GlobeCloseUp)] = []
+        for latitude in stride(from: -80.0, through: 80, by: 20) {
+            for longitude in [-179.0, -60, 2.35, 178] {
+                for radius in [300.0, 700, 1000, 1600, 3200, 6400, 9000] {
+                    for (size, shift, scale) in [(CGSize(width: 1100, height: 700), CGFloat(0), 1.0),
+                                                 (CGSize(width: 1920, height: 1080), -170, 1),
+                                                 (CGSize(width: 1728, height: 1117), 0, 2)] {
+                        let camera = GlobeCamera(latitude: latitude, longitude: longitude, radius: radius)
+                        if let closeUp = GlobeCloseUp(camera: camera, size: size, shift: shift, scale: scale) {
+                            all.append((camera, size, shift, scale, closeUp))
+                        }
+                    }
+                }
+            }
+        }
+        return all
+    }
+
+    func testCloseUpWaitsUntilTheWorldTextureWouldBlur() throws {
+        let size = CGSize(width: 1480, height: 900)
+        func closeUp(_ radius: Double, scale: Double = 1) -> GlobeCloseUp? {
+            GlobeCloseUp(camera: GlobeCamera(latitude: 48.8566, longitude: 2.3522, radius: radius), size: size, scale: scale)
+        }
+        // The whole Earth in the window: the world texture has more pixels than the screen, Retina included.
+        XCTAssertNil(closeUp(360))
+        XCTAssertNil(closeUp(360, scale: 2))
+        XCTAssertNotNil(closeUp(1000))
+        // A Retina display needs more of them, sooner.
+        XCTAssertNil(closeUp(700))
+        XCTAssertNotNil(closeUp(700, scale: 2))
+        // An unlaid view asks for nothing.
+        XCTAssertNil(GlobeCloseUp(camera: GlobeCamera(latitude: 0, longitude: 0, radius: 2000), size: .zero, scale: 1))
+    }
+
+    func testCloseUpCoversWhatTheViewShows() {
+        for (camera, size, shift, _, closeUp) in closeUps {
+            let projection = GlobeProjection(camera: camera, size: size, shift: shift)
+            let bounds = CGRect(origin: .zero, size: size)
+            // Every place in view and not too close to the rim is in it, unless it is far round a pole.
+            for latitude in stride(from: -80.0, through: 80, by: 4) {
+                for east in stride(from: -70.0, through: 70, by: 5) {
+                    let place = CLLocationCoordinate2D(latitude: latitude, longitude: camera.longitude + east)
+                    let unit = GlobeProjection.unit(place)
+                    guard projection.depth(unit) > 0.2, bounds.contains(projection.point(unit)), closeUp.visible.height < 2.99 else { continue }
+                    let x = place.longitude * .pi / 180, y = MercatorRect.y(sine: sin(latitude * .pi / 180))
+                    XCTAssertTrue(closeUp.visible.west <= x + 1e-3 && x - 1e-3 <= closeUp.visible.east
+                                  && closeUp.visible.south <= y + 1e-3 && y - 1e-3 <= closeUp.visible.north,
+                                  "\(place) from \(camera)")
+                }
+            }
+        }
+    }
+
+    func testPieceSuitsItsOwnCloseUpWithinMapKitsLimits() {
+        XCTAssertGreaterThan(closeUps.count, 300)
+        for (camera, _, _, scale, closeUp) in closeUps {
+            let maxPoints = 8e6 / (scale * scale)
+            let piece = closeUp.piece(maxPoints: maxPoints)
+            // Or the globe would ask for it again and again.
+            XCTAssertTrue(piece.rect.contains(closeUp.visible.turned(towards: piece.rect)), "\(camera)")
+            XCTAssertTrue(piece.suits(closeUp, wanted: piece, moving: false), "\(camera)")
+            // MapKit draws half of the map's width at most, 53.5 % of its height, and nothing past 85°.
+            XCTAssertLessThanOrEqual(piece.size.width, piece.mapWidth / 2, "\(camera)")
+            XCTAssertLessThanOrEqual(piece.size.height, piece.mapWidth * 0.535, "\(camera)")
+            XCTAssertLessThanOrEqual(piece.rect.north, MercatorRect.end + 1e-9, "\(camera)")
+            XCTAssertGreaterThanOrEqual(piece.rect.south, -MercatorRect.end - 1e-9, "\(camera)")
+            XCTAssertLessThanOrEqual(piece.size.width * piece.size.height, maxPoints, "\(camera)")
+            // Whole points, on a scale MapKit draws steadily.
+            XCTAssertEqual(piece.size.width, piece.size.width.rounded())
+            XCTAssertEqual(piece.rect.width / (2 * .pi) * piece.mapWidth, piece.size.width, accuracy: 1e-6)
+            let zoom = log2(piece.mapWidth / 256)
+            XCTAssertGreaterThan(abs(zoom - zoom.rounded()), 0.2)
+        }
+    }
+
+    func testPieceStaysForSmallMovesOnly() throws {
+        let size = CGSize(width: 1480, height: 900)
+        func closeUp(_ latitude: Double, _ longitude: Double, _ radius: Double) throws -> GlobeCloseUp {
+            try XCTUnwrap(GlobeCloseUp(camera: GlobeCamera(latitude: latitude, longitude: longitude, radius: radius), size: size, scale: 1))
+        }
+        let piece = try closeUp(45, 179, 3000).piece(maxPoints: 8e6)
+        func suits(_ view: GlobeCloseUp, moving: Bool = false) -> Bool {
+            piece.suits(view, wanted: view.piece(maxPoints: 8e6), moving: moving)
+        }
+        // A nudge, even across the date line, or a touch of zoom: nothing to load.
+        XCTAssertTrue(suits(try closeUp(45.5, -179.5, 3000)))
+        XCTAssertTrue(suits(try closeUp(45, 179, 3200)))
+        // Elsewhere, or twice as close: another piece is needed; on the way there, this one does for the zoom.
+        XCTAssertFalse(suits(try closeUp(45, 100, 3000)))
+        XCTAssertFalse(suits(try closeUp(45, 100, 3000), moving: true))
+        XCTAssertFalse(suits(try closeUp(45, 179, 5500)))
+        XCTAssertTrue(suits(try closeUp(45, 179, 5500), moving: true))
+        // Twice as far, it no longer covers the view.
+        XCTAssertFalse(suits(try closeUp(45, 179, 1500), moving: true))
+    }
+
+    func testMercatorHeights() {
+        XCTAssertEqual(MercatorRect.y(sine: 0), 0)
+        XCTAssertEqual(MercatorRect.latitude(y: MercatorRect.end), 85, accuracy: 1e-9)
+        XCTAssertEqual(MercatorRect.latitude(y: MercatorRect.y(sine: sin(48.8566 * .pi / 180))), 48.8566, accuracy: 1e-9)
+        // The poles are off the map: its ends stand for them.
+        XCTAssertLessThan(MercatorRect.y(sine: 1), MercatorRect.end)
+        XCTAssertEqual(MercatorRect.y(sine: -1), -MercatorRect.y(sine: 1))
+        let fiji = MercatorRect(west: 3, east: 3.4, south: -0.3, north: 0)
+        let samoa = MercatorRect(west: -3.1, east: -2.9, south: -0.3, north: 0)
+        XCTAssertTrue(fiji.intersects(samoa.turned(towards: fiji)))
+        XCTAssertFalse(fiji.intersects(samoa))
     }
 
     func testDeclutterGivesPillsToHeaviestAndFoldsTheRest() {

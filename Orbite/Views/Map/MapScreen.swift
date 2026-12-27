@@ -124,6 +124,8 @@ extension MapScreen {
         }
     }
 
+    private static let hideHUD = (ProcessInfo.processInfo.environment["ORBITE_HIDE"] ?? "").contains("hud")
+
     /// The HUD, or the replay bar while the day replays, at the widest variant `room` holds. The change
     /// from one variant to another animates: the capsule grows or shrinks, what it adds or drops fades.
     @ViewBuilder fileprivate func bottomBar(room: CGFloat) -> some View {
@@ -133,7 +135,7 @@ extension MapScreen {
                 .animation(.smooth(duration: 0.3), value: compact)
                 .background { probe(.replay) { ReplayBar(replay: replay) } }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
-        } else if !(ProcessInfo.processInfo.environment["ORBITE_HIDE"] ?? "").contains("hud") {
+        } else if !Self.hideHUD {
             let live = model.store.window.isLive
             let level: MapHUD.Level = if (barWidths[.hud(.full, live: live)] ?? 0) <= room {
                 .full
@@ -202,7 +204,6 @@ struct MapHUD: View {
                 if level == .full {
                     RateSparkline(rates: store.recentRates)
                         .frame(width: 64, height: 22)
-                        .drawingGroup()
                 }
             } else {
                 HStack(spacing: 6) {

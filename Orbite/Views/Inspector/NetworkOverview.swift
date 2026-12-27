@@ -7,10 +7,7 @@ struct NetworkOverview: View {
 
     var body: some View {
         let store = model.store
-        let network = model.network
         let live = store.window.isLive
-        let apps = store.sortedApps(filter: .all, sort: .traffic, search: "")
-        let countries = countryTotals()
 
         InspectorHeader(title: Self.computerName,
                         subtitle: live ? String(localized: "Overview · live") : String(localized: "Overview · \(Format.window(store.window, now: store.now))")) {
@@ -19,7 +16,50 @@ struct NetworkOverview: View {
                 .interpolation(.high)
         }
 
-        if live {
+        OverviewThroughput()
+
+        WhatsNewSection()
+
+        OverviewConnectionSection()
+
+        MobileDataSection()
+
+        NetworksSection()
+
+        OverviewActivitySections()
+
+        InspectorSection("Sources", defaultExpanded: false) {
+            InfoGrid {
+                InfoRow("Data", String(localized: "nettop (macOS), no admin rights"))
+                InfoRow("Domain names") {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(model.helper.state == .running ? Theme.live : Color.secondary.opacity(0.5))
+                            .frame(width: 6, height: 6)
+                        Text(model.helper.state.label)
+                        if model.helper.state == .notInstalled {
+                            Button("Turn On…") { model.helper.enable() }.controlSize(.mini)
+                        }
+                    }
+                }
+                InfoRow("Geolocation", model.geo.month.map { "DB-IP Lite · \($0)" } ?? "DB-IP Lite")
+                InfoRow("Mac's location", model.home.source.label)
+            }
+        }
+
+        AttributionFooter()
+    }
+}
+
+/// Live rates + sparkline (or period totals when viewing history), isolated so static overview sections
+/// do not rebuild every second.
+private struct OverviewThroughput: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let store = model.store
+        let _ = store.tick
+        if store.window.isLive {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     DirectionPill(direction: .up, value: Format.rate(store.totalRate.outPerSecond), large: true)
@@ -35,9 +75,16 @@ struct NetworkOverview: View {
         } else {
             TotalsBlock(window: store.totalWindow, rate: .zero, live: false)
         }
+    }
+}
 
-        WhatsNewSection()
+/// Connection details: updates on NetworkInfo's 3-second cadence and tunnel changes rather than every second.
+private struct OverviewConnectionSection: View {
+    @Environment(AppModel.self) private var model
 
+    var body: some View {
+        let store = model.store
+        let network = model.network
         InspectorSection("Connection") {
             InfoGrid {
                 InfoRow("Interface") {
@@ -79,10 +126,36 @@ struct NetworkOverview: View {
                 }
             }
         }
+    }
 
-        MobileDataSection()
+    /// Traffic to the iCloud Private Relay in the last ten minutes.
+    private func relayActive(_ store: TrafficStore) -> Bool {
+        let since = store.now - 600
+        return store.apps.values.contains { app in
+            app.hosts[SpecialHosts.privateRelayLabel].map { $0.lastSeen >= since } ?? false
+        }
+    }
 
-        NetworksSection()
+    private func statusText(_ network: NetworkInfo) -> String {
+        guard network.isOnline else { return String(localized: "Offline") }
+        var parts = [String(localized: "Online")]
+        if network.vpnActive { parts.append("VPN") }
+        if network.isExpensive { parts.append(String(localized: "expensive connection")) }
+        if network.isConstrained { parts.append(String(localized: "Low Data Mode")) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Activity summary, top apps, uploaders, privacy and countries — shares one `sortedApps` query per tick.
+private struct OverviewActivitySections: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let store = model.store
+        let _ = store.tick
+        let live = store.window.isLive
+        let apps = store.sortedApps(filter: .all, sort: .traffic, search: "")
+        let countries = countryTotals()
 
         InspectorSection("Activity") {
             InfoGrid {
@@ -124,9 +197,9 @@ struct NetworkOverview: View {
             }
         }
 
-        UploadersSection()
+        UploadersSection(visibleApps: apps)
 
-        PrivacyOverviewSection()
+        PrivacyOverviewSection(visibleApps: apps)
 
         if !countries.isEmpty {
             let top = Double(countries.first?.total ?? 1)
@@ -149,44 +222,6 @@ struct NetworkOverview: View {
                 }
             }
         }
-
-        InspectorSection("Sources", defaultExpanded: false) {
-            InfoGrid {
-                InfoRow("Data", String(localized: "nettop (macOS), no admin rights"))
-                InfoRow("Domain names") {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(model.helper.state == .running ? Theme.live : Color.secondary.opacity(0.5))
-                            .frame(width: 6, height: 6)
-                        Text(model.helper.state.label)
-                        if model.helper.state == .notInstalled {
-                            Button("Turn On…") { model.helper.enable() }.controlSize(.mini)
-                        }
-                    }
-                }
-                InfoRow("Geolocation", model.geo.month.map { "DB-IP Lite · \($0)" } ?? "DB-IP Lite")
-                InfoRow("Mac's location", model.home.source.label)
-            }
-        }
-
-        AttributionFooter()
-    }
-
-    /// Traffic to the iCloud Private Relay in the last ten minutes.
-    private func relayActive(_ store: TrafficStore) -> Bool {
-        let since = store.now - 600
-        return store.apps.values.contains { app in
-            app.hosts[SpecialHosts.privateRelayLabel].map { $0.lastSeen >= since } ?? false
-        }
-    }
-
-    private func statusText(_ network: NetworkInfo) -> String {
-        guard network.isOnline else { return String(localized: "Offline") }
-        var parts = [String(localized: "Online")]
-        if network.vpnActive { parts.append("VPN") }
-        if network.isExpensive { parts.append(String(localized: "expensive connection")) }
-        if network.isConstrained { parts.append(String(localized: "Low Data Mode")) }
-        return parts.joined(separator: " · ")
     }
 
     private func countryTotals() -> [(code: String, name: String, total: UInt64)] {
@@ -216,12 +251,15 @@ private struct SignalBars: View {
 }
 
 extension NetworkOverview {
-    /// The Mac's name, as in Sharing settings.
-    static var computerName: String {
+    /// Cached once: `Host.current().localizedName` performs a SystemConfiguration IPC call.
+    private static let cachedComputerName: String = {
         #if DEBUG
         // Screenshot mode never shows the real name.
         if Demo.isActive { return "MacBook Pro" }
         #endif
         return Host.current().localizedName ?? String(localized: "This Mac")
-    }
+    }()
+
+    /// The Mac's name, as in Sharing settings.
+    static var computerName: String { cachedComputerName }
 }

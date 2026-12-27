@@ -8,8 +8,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "2"
     DEVELOPMENT_TEAM: D9FCRQ6TA6
     # Stable Developer ID signature: macOS keeps the location grant and the helper
     # approval across rebuilds, and the helper only accepts this team's app.
@@ -155,6 +155,7 @@ targets:
       - path: Orbite/Model/AddressKind.swift
       - path: Orbite/Model/HostLabel.swift
       - path: Orbite/Views/Map/GeoMath.swift
+      - path: Orbite/Views/Map/GlobeCloseUp.swift
       - path: Orbite/Model/Journal.swift
       - path: Orbite/Model/Anomaly.swift
       - path: Orbite/Model/TrackerList.swift

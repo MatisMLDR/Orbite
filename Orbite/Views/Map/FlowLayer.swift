@@ -97,11 +97,16 @@ struct FlowOverlay: NSViewRepresentable {
     func updateNSView(_ view: FlowOverlayView, context: Context) {
         view.update(specs)
     }
+
+    static func dismantleNSView(_ view: FlowOverlayView, coordinator: ()) {
+        view.stopObserving()
+    }
 }
 
 final class FlowOverlayView: NSView {
     private static let speed: CGFloat = 150 // points per second
     private var groups: [String: (spec: FlowSpec, layer: CALayer)] = [:]
+    private var observers: [NSObjectProtocol] = []
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -115,6 +120,47 @@ final class FlowOverlayView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        stopObserving()
+        guard let window else {
+            setPaused(true)
+            return
+        }
+        let center = NotificationCenter.default
+        let names: [(Notification.Name, Any?)] = [
+            (NSWindow.didChangeOcclusionStateNotification, window),
+            (NSWindow.didMiniaturizeNotification, window),
+            (NSWindow.didDeminiaturizeNotification, window),
+            (NSApplication.didHideNotification, nil),
+            (NSApplication.didUnhideNotification, nil),
+        ]
+        observers = names.map { name, object in
+            center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updatePlaybackState() }
+            }
+        }
+        updatePlaybackState()
+    }
+
+    func stopObserving() {
+        let center = NotificationCenter.default
+        for observer in observers { center.removeObserver(observer) }
+        observers.removeAll()
+    }
+
+    private func updatePlaybackState() {
+        guard let window else { setPaused(true); return }
+        let visible = !NSApp.isHidden && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        setPaused(!visible)
+    }
+
+    private func setPaused(_ paused: Bool) {
+        guard let root = layer else { return }
+        let target: Float = paused ? 0 : 1
+        if root.speed != target { root.speed = target }
+    }
+
     func update(_ specs: [FlowSpec]) {
         guard let root = layer else { return }
         let scale = window?.backingScaleFactor ?? 2
@@ -124,7 +170,15 @@ final class FlowOverlayView: NSView {
         for spec in specs where spec.particles > 0 && spec.points.count > 1 {
             let key = "\(spec.id)|\(spec.outbound)"
             keep.insert(key)
-            if let existing = groups[key], existing.spec == spec { continue }
+            if let existing = groups[key] {
+                if existing.spec == spec { continue }
+                // Only emphasis changed: update opacity in place instead of rebuilding comet animations.
+                if existing.spec.particles == spec.particles && existing.spec.points == spec.points {
+                    existing.layer.opacity = spec.emphasized ? 1 : 0.25
+                    groups[key] = (spec, existing.layer)
+                    continue
+                }
+            }
             groups[key]?.layer.removeFromSuperlayer()
             let group = makeGroup(spec, scale: scale)
             root.addSublayer(group)

@@ -220,7 +220,8 @@ final class DemoFeed {
         liveStep(at: Date())
         let store = model.store
         model.networks.ingest(store: store, network: model.network.currentNetwork, now: store.now)
-        model.menuBarFeed.update(from: store)
+        model.menuBarFeed.update(from: store, enabled: model.ui.menuBarEnabled,
+                                 hidden: model.ui.menuBarItemHidden, style: model.ui.menuBarStyle)
         model.network.setDemoLinkRate(store.totalRate)
     }
 

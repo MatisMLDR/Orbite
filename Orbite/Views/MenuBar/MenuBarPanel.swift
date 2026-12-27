@@ -25,7 +25,6 @@ struct MenuBarPanel: View {
                 }
                 RateSparkline(rates: store.recentRates)
                     .frame(height: 34)
-                    .drawingGroup()
                     .accessibilityHidden(true)
                 stats
             }

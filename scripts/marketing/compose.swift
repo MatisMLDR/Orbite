@@ -125,7 +125,7 @@ for feature in features {
     save(rep, feature.file)
 }
 
-// MARK: - GitHub social preview, 1280 × 640.
+// MARK: - GitHub social preview, 1280 × 640, in JPEG: GitHub refuses images of 1 MB or more.
 
 let icon = NSImage(contentsOf: root.appendingPathComponent("Orbite/Assets.xcassets/AppIcon.appiconset/icon_512x512@2x.png"))!
 let social = canvas(1280, 640) { rect in
@@ -151,7 +151,7 @@ let social = canvas(1280, 640) { rect in
          color: glow.blended(withFraction: 0.35, of: .white)!, in: CGRect(x: 72, y: 80, width: 600, height: 30),
          alignment: .left)
 }
-save(social, "social-preview.png", jpeg: false)
+save(social, "social-preview.jpg")
 
 // MARK: - DMG background, 660 × 400 points, at 1x and 2x.
 

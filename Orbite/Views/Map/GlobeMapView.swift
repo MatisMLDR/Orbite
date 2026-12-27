@@ -27,6 +27,19 @@ struct GlobeMapView: View {
     let onSelect: (String) -> Void
     let onHome: () -> Void
 
+    private struct Flight: Equatable {
+        let from: GlobeCamera
+        let to: GlobeCamera
+        let start: TimeInterval
+        static let duration = 0.9
+
+        func camera(at time: TimeInterval) -> GlobeCamera {
+            let t = min(1, max(0, (time - start) / Self.duration))
+            let eased = t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2
+            return from.interpolated(to: to, eased)
+        }
+    }
+
     @State private var camera: GlobeCamera?
     @State private var size: CGSize = .zero
     @State private var texture: CGImage?
@@ -35,24 +48,32 @@ struct GlobeMapView: View {
     @State private var isMoving = false
     @State private var epoch = 0
     @State private var settle: Task<Void, Never>?
-    @State private var flight: Task<Void, Never>?
+    @State private var flight: Flight?
+    @State private var flightEnd: Task<Void, Never>?
     @State private var dragged: CGSize = .zero
     @State private var didFrame = false
     /// Where the sun stands overhead, as a unit vector: lights the globe and casts the arcs' shadows.
     @State private var sun = GlobeProjection.unit(GeoMath.subsolarPoint(at: .now))
 
     var body: some View {
-        // Zoomed in, the panels move nothing: nothing to draw again.
-        TimelineView(.animation(paused: !gliding || follow == 0)) { context in
+        // Zoomed in, the panels move nothing: nothing to draw again unless flying.
+        TimelineView(.animation(paused: (!gliding || follow == 0) && flight == nil)) { context in
+            let now = context.date.timeIntervalSinceReferenceDate
             let pose = pose(at: context.date)
             ZStack {
-                backdrop(shift: pose.shift)
-                if let camera = shownCamera(pose.sway), size.width > 0, size.height > 0 {
+                GlobeBackdrop(dark: scheme == .dark, shift: pose.shift, size: size)
+                    .equatable()
+                if let camera = shownCamera(pose.sway, at: now), size.width > 0, size.height > 0 {
                     let projection = GlobeProjection(camera: camera, size: size, shift: pose.shift)
-                    GlobeSurface(camera: camera, texture: texture, dark: scheme == .dark,
-                                 light: dayNight ? sun : projection.viewLight, dayNight: dayNight, shift: pose.shift)
+                    let light = dayNight ? sun : projection.viewLight
+                    GlobeSurface(camera: camera, landing: flight?.to, texture: texture, dark: scheme == .dark,
+                                 light: light, dayNight: dayNight, shift: pose.shift)
                         .allowsHitTesting(false)
-                    lines(projection)
+                    GlobeLinesView(camera: camera, size: size, shift: pose.shift, lines: scene.lines,
+                                   homeLatitude: scene.homeLatitude, homeLongitude: scene.homeLongitude,
+                                   light: light, dark: scheme == .dark, arcs: arcs)
+                        .equatable()
+                        .allowsHitTesting(false)
                     Group {
                         if !flows.isEmpty && !hidesFlows {
                             FlowLayer(flows: flows, cameraEpoch: epoch) { flow in
@@ -63,7 +84,11 @@ struct GlobeMapView: View {
                         }
                     }
                     .animation(.easeOut(duration: 0.25), value: hidesFlows)
-                    markers(projection)
+                    GlobeMarkersView(camera: camera, size: size, shift: pose.shift, markers: scene.markers,
+                                     homeLatitude: scene.homeLatitude, homeLongitude: scene.homeLongitude,
+                                     homeActive: scene.homeActive, placements: placements,
+                                     onSelect: onSelect, onHome: onHome)
+                        .equatable()
                 }
             }
         }
@@ -82,7 +107,9 @@ struct GlobeMapView: View {
                 moved()
             }
         }
-        .task {
+        .task(id: dayNight) {
+            guard dayNight else { return }
+            if sunDate == nil { sun = GlobeProjection.unit(GeoMath.subsolarPoint(at: .now)) }
             // The terminator moves a quarter of a degree a minute.
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(60))
@@ -93,136 +120,25 @@ struct GlobeMapView: View {
             sun = GlobeProjection.unit(GeoMath.subsolarPoint(at: sunDate ?? .now))
         }
         .task(id: scheme) {
-            if let image = await GlobeTexture.load(dark: scheme == .dark) { texture = image }
+            if let image = await GlobeTexture.load(dark: scheme == .dark), !Task.isCancelled { texture = image }
         }
         .onDisappear {
             settle?.cancel()
-            flight?.cancel()
+            flightEnd?.cancel()
         }
-    }
-
-    // MARK: Drawing
-
-    private func backdrop(shift: CGFloat) -> some View {
-        let colors: [Color] = scheme == .dark
-            ? [Color(red: 0.08, green: 0.10, blue: 0.17), Color(red: 0.01, green: 0.015, blue: 0.035)]
-            : [Color(red: 0.98, green: 0.99, blue: 1.0), Color(red: 0.83, green: 0.87, blue: 0.93)]
-        // Centred on the globe, wherever the side panels push it.
-        let center = UnitPoint(x: 0.5 + shift / max(size.width, 1), y: 0.5)
-        return RadialGradient(colors: colors, center: center, startRadius: 0,
-                              endRadius: max(size.width, size.height) * 0.75)
-    }
-
-    private struct ArcStroke {
-        let line: MapScene.Line
-        let front: Path
-        let behind: Path
-        let shadow: Path
-        /// Where the arc lands, when that side of the Earth faces the viewer.
-        let end: CGPoint?
-    }
-
-    /// Connection arcs flying above the globe: hidden behind the Earth, fainter where they pass behind
-    /// its rim, with a faint shadow cast by the light (the sun, on its day side), further away as they climb.
-    /// Each lands on a small dot, seen even when its place has no pill or dot of its own.
-    private func lines(_ projection: GlobeProjection) -> some View {
-        let lineColor = Theme.line(scheme, look: .globe)
-        let glowColor = Theme.lineGlow(scheme, look: .globe)
-        // A soft blue-grey shade rather than black, lighter on the colourful day map.
-        let shadowColor = scheme == .dark
-            ? Color(red: 0.0, green: 0.03, blue: 0.08).opacity(0.22)
-            : Color(red: 0.08, green: 0.16, blue: 0.26).opacity(0.12)
-        let strokes = scene.lines.compactMap { line -> ArcStroke? in
-            let arc = arcs.arc(line.id, from: scene.home, to: line.coordinate)
-            let runs = projection.runs(arc.flight)
-            guard !runs.isEmpty else { return nil }
-            var front = Path(), behind = Path(), shadow = Path()
-            for run in runs {
-                if run.front { front.addLines(run.points) } else { behind.addLines(run.points) }
-            }
-            if line.emphasized {
-                for run in projection.shadowRuns(arc.flight, sun: dayNight ? sun : projection.viewLight) {
-                    shadow.addLines(run)
-                }
-            }
-            return ArcStroke(line: line, front: front, behind: behind, shadow: shadow,
-                             end: projection.project(line.coordinate))
-        }
-        let radius = projection.camera.radius
-        let disc = CGRect(x: projection.center.x - radius, y: projection.center.y - radius, width: radius * 2, height: radius * 2)
-        return Canvas { context, _ in
-            // Shadows fall on the Earth only.
-            context.drawLayer { ground in
-                ground.clip(to: Path(ellipseIn: disc))
-                for stroke in strokes {
-                    ground.stroke(stroke.shadow, with: .color(shadowColor),
-                                  style: StrokeStyle(lineWidth: max(1, stroke.line.width * 0.6), lineCap: .round, lineJoin: .round))
-                }
-            }
-            for stroke in strokes {
-                let line = stroke.line
-                let opacity = line.emphasized ? 0.82 : 0.1
-                context.stroke(stroke.behind, with: .color(lineColor.opacity(opacity * 0.4)),
-                               style: StrokeStyle(lineWidth: line.width, lineCap: .round, lineJoin: .round))
-                if line.glowing {
-                    context.stroke(stroke.front, with: .color(glowColor.opacity(0.22)),
-                                   style: StrokeStyle(lineWidth: line.width + 6, lineCap: .round, lineJoin: .round))
-                }
-                context.stroke(stroke.front, with: .color(lineColor.opacity(opacity)),
-                               style: StrokeStyle(lineWidth: line.width, lineCap: .round, lineJoin: .round))
-            }
-            for stroke in strokes {
-                guard let end = stroke.end else { continue }
-                let fade = stroke.line.emphasized ? 1 : 0.35
-                context.fill(Path(ellipseIn: CGRect(x: end.x - 4, y: end.y - 4, width: 8, height: 8)),
-                             with: .color(.white.opacity(0.95 * fade)))
-                context.fill(Path(ellipseIn: CGRect(x: end.x - 2.75, y: end.y - 2.75, width: 5.5, height: 5.5)),
-                             with: .color(lineColor.opacity(fade)))
-            }
-        }
-        .allowsHitTesting(false)
-    }
-
-    /// Places on the visible face: dots, then pills on top, then the Mac.
-    private func markers(_ projection: GlobeProjection) -> some View {
-        ZStack {
-            ForEach(scene.markers) { marker in
-                if placements[marker.id] == .dot || placements[marker.id] == nil,
-                   let point = projection.project(marker.coordinate) {
-                    SiteDot(active: marker.active, dimmed: marker.dimmed)
-                        .onTapGesture { onSelect(marker.id) }
-                        .help(marker.title)
-                        .position(point)
-                }
-            }
-            ForEach(scene.markers) { marker in
-                if case .pill(let extra) = placements[marker.id], let point = projection.project(marker.coordinate) {
-                    CityPill(title: marker.title, extra: extra, active: marker.active,
-                             selected: marker.selected, dimmed: marker.dimmed)
-                        .onTapGesture { onSelect(marker.id) }
-                        .position(point)
-                }
-            }
-            if let point = projection.project(scene.home) {
-                HomePin(active: scene.homeActive)
-                    .onTapGesture(perform: onHome)
-                    .position(point)
-            }
-        }
-        // Flexible, never the measured size: a fixed frame becomes the split view's minimum size,
-        // and AppKit loops on its constraints until it throws.
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: Camera
 
     /// Radius at which the whole Earth fits, clear of the HUD.
     private var fitRadius: Double { Double(min(size.width, size.height)) * 0.4 }
-    /// From a small Earth far away to about a country across the window; past it the map turns blurry.
+    /// From a small Earth far away to about a country across the window: GlobeDetail keeps the map sharp all the way.
     private var radiusRange: ClosedRange<Double> {
         let side = Double(min(size.width, size.height))
-        return max(40, side * 0.14)...max(1600, fitRadius * 3)
+        return max(40, side * 0.14)...max(6400, fitRadius * 16)
     }
+    /// « Recentrer » stays further away: places close together still show with the countries around them.
+    private var framingRadius: Double { max(1600, fitRadius * 3) }
 
     private var drag: some Gesture {
         DragGesture(minimumDistance: 2)
@@ -246,7 +162,7 @@ struct GlobeMapView: View {
 
     private func turn(dx: Double, dy: Double) {
         guard var current = camera else { return }
-        flight?.cancel()
+        land()
         current.rotate(dx: dx, dy: dy)
         camera = current
         moved()
@@ -254,7 +170,7 @@ struct GlobeMapView: View {
 
     private func zoom(_ factor: Double) {
         guard var current = camera else { return }
-        flight?.cancel()
+        land()
         current.radius = min(radiusRange.upperBound, max(radiusRange.lowerBound, current.radius * factor))
         camera = current
         moved()
@@ -308,7 +224,7 @@ struct GlobeMapView: View {
         markers.sort { scene.weights[$0.id, default: 0] > scene.weights[$1.id, default: 0] }
         let points = [scene.home] + markers.prefix(80).map(\.coordinate)
         guard let target = GlobeCamera.framing(points, around: scene.home, fit: fitRadius,
-                                               maxRadius: radiusRange.upperBound) else { return }
+                                               maxRadius: framingRadius) else { return }
         if animated {
             fly(to: target)
         } else {
@@ -318,22 +234,29 @@ struct GlobeMapView: View {
     }
 
     private func fly(to target: GlobeCamera) {
+        land()
         guard let start = camera else { return }
-        flight?.cancel()
-        flight = Task {
-            let clock = ContinuousClock()
-            let began = clock.now
-            let duration = 0.9
-            while !Task.isCancelled {
-                let elapsed = began.duration(to: clock.now)
-                let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-                let t = min(1, seconds / duration)
-                let eased = t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2
-                camera = start.interpolated(to: target, eased)
-                moved()
-                if t >= 1 { break }
-                try? await Task.sleep(for: .milliseconds(8))
-            }
+        let now = Date.now.timeIntervalSinceReferenceDate
+        flight = Flight(from: start, to: target, start: now)
+        if !isMoving { isMoving = true }
+        settle?.cancel()
+        flightEnd = Task {
+            try? await Task.sleep(for: .seconds(Flight.duration))
+            guard !Task.isCancelled else { return }
+            camera = target
+            flight = nil
+            flightEnd = nil
+            moved()
+        }
+    }
+
+    /// Ends the flight where it is.
+    private func land() {
+        flightEnd?.cancel()
+        flightEnd = nil
+        if let active = flight {
+            camera = active.camera(at: Date.now.timeIntervalSinceReferenceDate)
+            flight = nil
         }
     }
 
@@ -341,7 +264,7 @@ struct GlobeMapView: View {
     private var follow: Double { camera?.panelFollow(in: size) ?? 1 }
 
     /// The flows wait for the globe to stop, and to land beside the panels.
-    private var hidesFlows: Bool { isMoving || (gliding && follow > 0) }
+    private var hidesFlows: Bool { isMoving || flight != nil || (gliding && follow > 0) }
 
     /// Where the side panels put the globe at `date`: its shift, and the camera's sway, which grows with
     /// the speed of the glide. Both whole while the Earth fits in the view, none once it covers it.
@@ -352,9 +275,9 @@ struct GlobeMapView: View {
         return (CGFloat(glide.value(at: now) * follow), GlobeSway(speed: glide.speed(at: now) * follow))
     }
 
-    /// The camera as drawn, with its sway. Turning and zooming change the camera itself.
-    private func shownCamera(_ sway: GlobeSway) -> GlobeCamera? {
-        guard var shown = camera else { return nil }
+    /// The camera as drawn, with its flight and sway. Turning and zooming change the camera itself.
+    private func shownCamera(_ sway: GlobeSway, at time: TimeInterval = Date.now.timeIntervalSinceReferenceDate) -> GlobeCamera? {
+        guard var shown = flight?.camera(at: time) ?? camera else { return nil }
         shown.radius *= sway.scale
         shown.longitude -= sway.spin
         return shown
@@ -368,6 +291,172 @@ struct GlobeMapView: View {
         if result != placements {
             withAnimation(.easeInOut(duration: 0.2)) { placements = result }
         }
+    }
+}
+
+/// Space backdrop behind the globe, equatable so 1-second flow updates skip rebuilding it.
+private struct GlobeBackdrop: View, Equatable {
+    let dark: Bool
+    let shift: CGFloat
+    let size: CGSize
+
+    var body: some View {
+        let colors: [Color] = dark
+            ? [Color(red: 0.08, green: 0.10, blue: 0.17), Color(red: 0.01, green: 0.015, blue: 0.035)]
+            : [Color(red: 0.98, green: 0.99, blue: 1.0), Color(red: 0.83, green: 0.87, blue: 0.93)]
+        // Centred on the globe, wherever the side panels push it.
+        let center = UnitPoint(x: 0.5 + shift / max(size.width, 1), y: 0.5)
+        RadialGradient(colors: colors, center: center, startRadius: 0,
+                       endRadius: max(size.width, size.height) * 0.75)
+    }
+}
+
+/// Connection arcs and their ground shadows. Equatable so flow-rate ticks do not re-project 260 arcs
+/// or re-rasterize the full-window Canvas while the globe and lines stay still.
+private struct GlobeLinesView: View, Equatable {
+    let camera: GlobeCamera
+    let size: CGSize
+    let shift: CGFloat
+    let lines: [MapScene.Line]
+    let homeLatitude: Double
+    let homeLongitude: Double
+    let light: SIMD3<Double>
+    let dark: Bool
+    let arcs: GlobeArcs
+
+    nonisolated static func == (lhs: GlobeLinesView, rhs: GlobeLinesView) -> Bool {
+        MainActor.assumeIsolated {
+            lhs.camera == rhs.camera && lhs.size == rhs.size && lhs.shift == rhs.shift
+                && lhs.lines == rhs.lines && lhs.homeLatitude == rhs.homeLatitude
+                && lhs.homeLongitude == rhs.homeLongitude && lhs.light == rhs.light && lhs.dark == rhs.dark
+        }
+    }
+
+    private struct ArcStroke {
+        let line: MapScene.Line
+        let front: Path
+        let behind: Path
+        let shadow: Path
+        /// Where the arc lands, when that side of the Earth faces the viewer.
+        let end: CGPoint?
+    }
+
+    var body: some View {
+        let scheme: ColorScheme = dark ? .dark : .light
+        let projection = GlobeProjection(camera: camera, size: size, shift: shift)
+        let home = CLLocationCoordinate2D(latitude: homeLatitude, longitude: homeLongitude)
+        let lineColor = Theme.line(scheme, look: .globe)
+        let glowColor = Theme.lineGlow(scheme, look: .globe)
+        // A soft blue-grey shade rather than black, lighter on the colourful day map.
+        let shadowColor = dark
+            ? Color(red: 0.0, green: 0.03, blue: 0.08).opacity(0.22)
+            : Color(red: 0.08, green: 0.16, blue: 0.26).opacity(0.12)
+        let strokes = lines.compactMap { line -> ArcStroke? in
+            let arc = arcs.arc(line.id, from: home, to: line.coordinate)
+            let runs = projection.runs(arc.flight)
+            guard !runs.isEmpty else { return nil }
+            var front = Path(), behind = Path(), shadow = Path()
+            for run in runs {
+                if run.front { front.addLines(run.points) } else { behind.addLines(run.points) }
+            }
+            if line.emphasized {
+                for run in projection.shadowRuns(arc.flight, sun: light) {
+                    shadow.addLines(run)
+                }
+            }
+            return ArcStroke(line: line, front: front, behind: behind, shadow: shadow,
+                             end: projection.project(line.coordinate))
+        }
+        let radius = projection.camera.radius
+        let disc = CGRect(x: projection.center.x - radius, y: projection.center.y - radius, width: radius * 2, height: radius * 2)
+        Canvas { context, _ in
+            // Shadows fall on the Earth only: clip a copy of the context without allocating an offscreen layer.
+            var ground = context
+            ground.clip(to: Path(ellipseIn: disc))
+            for stroke in strokes where !stroke.shadow.isEmpty {
+                ground.stroke(stroke.shadow, with: .color(shadowColor),
+                              style: StrokeStyle(lineWidth: max(1, stroke.line.width * 0.6), lineCap: .round, lineJoin: .round))
+            }
+            for stroke in strokes {
+                let line = stroke.line
+                let opacity = line.emphasized ? 0.82 : 0.1
+                if !stroke.behind.isEmpty {
+                    context.stroke(stroke.behind, with: .color(lineColor.opacity(opacity * 0.4)),
+                                   style: StrokeStyle(lineWidth: line.width, lineCap: .round, lineJoin: .round))
+                }
+                if line.glowing && !stroke.front.isEmpty {
+                    context.stroke(stroke.front, with: .color(glowColor.opacity(0.22)),
+                                   style: StrokeStyle(lineWidth: line.width + 6, lineCap: .round, lineJoin: .round))
+                }
+                if !stroke.front.isEmpty {
+                    context.stroke(stroke.front, with: .color(lineColor.opacity(opacity)),
+                                   style: StrokeStyle(lineWidth: line.width, lineCap: .round, lineJoin: .round))
+                }
+            }
+            for stroke in strokes {
+                guard let end = stroke.end else { continue }
+                let fade = stroke.line.emphasized ? 1 : 0.35
+                context.fill(Path(ellipseIn: CGRect(x: end.x - 4, y: end.y - 4, width: 8, height: 8)),
+                             with: .color(.white.opacity(0.95 * fade)))
+                context.fill(Path(ellipseIn: CGRect(x: end.x - 2.75, y: end.y - 2.75, width: 5.5, height: 5.5)),
+                             with: .color(lineColor.opacity(fade)))
+            }
+        }
+    }
+}
+
+/// Places on the visible face: dots, then pills on top, then the Mac. Equatable to skip flow-only ticks.
+private struct GlobeMarkersView: View, Equatable {
+    let camera: GlobeCamera
+    let size: CGSize
+    let shift: CGFloat
+    let markers: [MapScene.Marker]
+    let homeLatitude: Double
+    let homeLongitude: Double
+    let homeActive: Bool
+    let placements: [String: Declutter.Placement]
+    let onSelect: (String) -> Void
+    let onHome: () -> Void
+
+    nonisolated static func == (lhs: GlobeMarkersView, rhs: GlobeMarkersView) -> Bool {
+        MainActor.assumeIsolated {
+            lhs.camera == rhs.camera && lhs.size == rhs.size && lhs.shift == rhs.shift
+                && lhs.markers == rhs.markers && lhs.homeLatitude == rhs.homeLatitude
+                && lhs.homeLongitude == rhs.homeLongitude && lhs.homeActive == rhs.homeActive
+                && lhs.placements == rhs.placements
+        }
+    }
+
+    var body: some View {
+        let projection = GlobeProjection(camera: camera, size: size, shift: shift)
+        let home = CLLocationCoordinate2D(latitude: homeLatitude, longitude: homeLongitude)
+        ZStack {
+            ForEach(markers) { marker in
+                if placements[marker.id] == .dot || placements[marker.id] == nil,
+                   let point = projection.project(marker.coordinate) {
+                    SiteDot(active: marker.active, dimmed: marker.dimmed)
+                        .onTapGesture { onSelect(marker.id) }
+                        .help(marker.title)
+                        .position(point)
+                }
+            }
+            ForEach(markers) { marker in
+                if case .pill(let extra) = placements[marker.id], let point = projection.project(marker.coordinate) {
+                    CityPill(title: marker.title, extra: extra, active: marker.active,
+                             selected: marker.selected, dimmed: marker.dimmed)
+                        .onTapGesture { onSelect(marker.id) }
+                        .position(point)
+                }
+            }
+            if let point = projection.project(home) {
+                HomePin(active: homeActive)
+                    .onTapGesture(perform: onHome)
+                    .position(point)
+            }
+        }
+        // Flexible, never the measured size: a fixed frame becomes the split view's minimum size,
+        // and AppKit loops on its constraints until it throws.
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

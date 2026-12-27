@@ -36,6 +36,7 @@ final class DiagnosisRunner {
         progress.cancel()
 
         let store = model.store
+        store.syncForUI()
         let now = store.now
         let identity = network.currentNetwork
         let record = identity.flatMap { model.networks.record($0.id) }

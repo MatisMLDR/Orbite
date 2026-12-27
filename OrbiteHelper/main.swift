@@ -30,6 +30,7 @@ final class HelperService: NSObject, NSXPCListenerDelegate, OrbiteHelperProtocol
 
     func dnsMappings(after sequence: UInt64, reply: @escaping @Sendable (Data, UInt64) -> Void) {
         let (mappings, latest) = sniffer.mappings(after: sequence)
+        guard !mappings.isEmpty else { reply(Data(), latest); return }
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         reply((try? encoder.encode(mappings)) ?? Data(), latest)

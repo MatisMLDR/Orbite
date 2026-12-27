@@ -16,34 +16,60 @@ final class MenuBarFeed {
     @ObservationIgnored private var everySecond = true
     /// 2-second mode: one sample came in since the last update.
     @ObservationIgnored private var holding = false
+    /// Settings › Menu Bar is previewing all four styles simultaneously.
+    @ObservationIgnored private var previewing = false
 
-    /// Called after each sample.
-    func update(from store: TrafficStore) {
-        if !everySecond {
+    /// Called after each sample. Only formats the fields shown by the active style (or all styles while previewing).
+    func update(from store: TrafficStore, enabled: Bool, hidden: Bool, style: MenuBarStyle) {
+        guard previewing || (enabled && !hidden) else { return }
+        if !everySecond && !previewing {
             holding.toggle()
             if holding { return }
         }
-        publish(store)
+        publish(store, style: previewing ? nil : style)
     }
 
     /// Every second while the window is open, every 2 seconds otherwise.
-    func setEverySecond(_ value: Bool, store: TrafficStore) {
+    func setEverySecond(_ value: Bool, store: TrafficStore, enabled: Bool, hidden: Bool, style: MenuBarStyle) {
         guard value != everySecond else { return }
         everySecond = value
         holding = false
-        publish(store)
+        guard previewing || (enabled && !hidden) else { return }
+        publish(store, style: previewing ? nil : style)
     }
 
-    private func publish(_ store: TrafficStore) {
-        let recent = store.recentRates.suffix(everySecond ? 1 : 2)
-        let count = Double(max(recent.count, 1))
-        let up = recent.reduce(0) { $0 + $1.outPerSecond } / count
-        let down = recent.reduce(0) { $0 + $1.inPerSecond } / count
-        set(\.upText, Format.rate(up))
-        set(\.downText, Format.rate(down))
-        set(\.sending, up > 0)
-        set(\.receiving, down > 0)
-        set(\.columns, Self.columns(store.recentRates))
+    func setPreviewing(_ value: Bool, store: TrafficStore) {
+        guard value != previewing else { return }
+        previewing = value
+        if value { publish(store, style: nil) }
+    }
+
+    func refreshNow(from store: TrafficStore, style: MenuBarStyle) {
+        publish(store, style: previewing ? nil : style)
+    }
+
+    private func publish(_ store: TrafficStore, style: MenuBarStyle?) {
+        let needsRates = style == nil || style == .rates || style == .graphAndRates
+        let needsFlags = style == nil || style == .icon
+        let needsGraph = style == nil || style == .graph || style == .graphAndRates
+
+        if needsRates || needsFlags {
+            let recent = store.recentRates.suffix(everySecond ? 1 : 2)
+            let count = Double(max(recent.count, 1))
+            let up = recent.reduce(0) { $0 + $1.outPerSecond } / count
+            let down = recent.reduce(0) { $0 + $1.inPerSecond } / count
+            if needsRates {
+                set(\.upText, Format.rate(up))
+                set(\.downText, Format.rate(down))
+            }
+            if needsFlags {
+                set(\.sending, up > 0)
+                set(\.receiving, down > 0)
+            }
+        }
+        if needsGraph {
+            set(\.columns, Self.columns(store.recentRates))
+        }
     }
 
     private func set<Value: Equatable>(_ keyPath: ReferenceWritableKeyPath<MenuBarFeed, Value>, _ value: Value) {
@@ -51,13 +77,18 @@ final class MenuBarFeed {
     }
 
     private static func columns(_ rates: [Rate]) -> [Traffic] {
-        let recent = Array(rates.suffix(30))
-        let padded = Array(repeating: Rate.zero, count: 30 - recent.count) + recent
-        return stride(from: 0, to: 30, by: 2).map { index in
-            let pair = padded[index..<index + 2]
-            return Traffic(bytesIn: UInt64(pair.reduce(0) { $0 + $1.inPerSecond }),
-                           bytesOut: UInt64(pair.reduce(0) { $0 + $1.outPerSecond }))
+        let total = rates.count
+        let start = total - 30
+        var result: [Traffic] = []
+        result.reserveCapacity(15)
+        for index in stride(from: 0, to: 30, by: 2) {
+            let a = start + index
+            let b = a + 1
+            let inRate = (a >= 0 ? rates[a].inPerSecond : 0) + (b >= 0 ? rates[b].inPerSecond : 0)
+            let outRate = (a >= 0 ? rates[a].outPerSecond : 0) + (b >= 0 ? rates[b].outPerSecond : 0)
+            result.append(Traffic(bytesIn: UInt64(inRate), bytesOut: UInt64(outRate)))
         }
+        return result
     }
 }
 

@@ -20,12 +20,13 @@ final class JournalStore {
     @ObservationIgnored private var ticks = 0
     @ObservationIgnored private var awaySince: Int?
     @ObservationIgnored private var lastTick: Int?
+    @ObservationIgnored private var needsSave = false
 
     private static let lastVisitKey = "journalLastVisit"
     static let awayThreshold = 30 * 60
     static let awayFloor: UInt64 = 20_000_000
 
-    static var file: URL { HistoryStore.directory.appendingPathComponent("journal.json") }
+    nonisolated static var file: URL { HistoryStore.directory.appendingPathComponent("journal.json") }
 
     init() {
         let now = Int(Date().timeIntervalSince1970)
@@ -108,14 +109,18 @@ final class JournalStore {
         case .domain(let id, _, _), .country(let id, _, _, _): id
         }
         let browser = Browsers.contains(store.apps[appID]?.identity)
+        let knownBefore = state.apps.count + state.domains.count + state.countries.count
         if let event = JournalRules.observe(observation, in: &state, now: now, isBrowser: browser) {
             add(event, now: now)
+        } else if state.apps.count + state.domains.count + state.countries.count != knownBefore {
+            needsSave = true
         }
     }
 
     private func add(_ event: JournalEvent, now: Int) {
         JournalRules.append(event, to: &state, now: now)
         events = state.events
+        needsSave = true
     }
 
     // MARK: - Periodic checks
@@ -201,7 +206,19 @@ final class JournalStore {
 
     // MARK: - Storage
 
+    /// Returns a Sendable copy when the journal changed since the last save, nil otherwise.
+    func snapshotForSave() -> JournalState? {
+        guard needsSave else { return nil }
+        needsSave = false
+        return state
+    }
+
     func save() {
+        needsSave = false
+        Self.write(state)
+    }
+
+    nonisolated static func write(_ state: JournalState) {
         do {
             try FileManager.default.createDirectory(at: HistoryStore.directory, withIntermediateDirectories: true)
             try JSONEncoder().encode(state).write(to: Self.file, options: .atomic)
@@ -216,5 +233,6 @@ final class JournalStore {
         state = JournalState(now: Int(Date().timeIntervalSince1970), learning: true)
         events = []
         awaySince = nil
+        needsSave = false
     }
 }

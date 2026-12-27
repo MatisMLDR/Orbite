@@ -34,20 +34,63 @@ final class TrafficStore {
     private(set) var tunnelShare: Double?
     private(set) var tunnelInterface: String?
 
+    private struct ProcessKey: Hashable {
+        var pid: Int32
+        var name: String
+    }
+
+    private struct SocketKey: Hashable {
+        var pid: Int32
+        var transport: TransportKind
+        var localAddress: String
+        var localPort: Int
+    }
+
+    private struct FlowKey: Hashable {
+        var pid: Int32
+        var transport: TransportKind
+        var localAddress: String
+        var localPort: Int
+        var remoteAddress: String
+        var remotePort: Int
+    }
+
     @ObservationIgnored private(set) var global = ActivityStats()
     @ObservationIgnored private var endpoints: [String: Endpoint] = [:]
-    @ObservationIgnored private var previousFlows: [String: Traffic] = [:]
-    @ObservationIgnored private var previousProcesses: [String: Traffic] = [:]
-    @ObservationIgnored private var previousRetransmits: [String: UInt64] = [:]
+    @ObservationIgnored private var normalizedAddresses: [String: String] = [:]
+    @ObservationIgnored private var previousFlows: [FlowKey: Traffic] = [:]
+    @ObservationIgnored private var nextFlows: [FlowKey: Traffic] = [:]
+    @ObservationIgnored private var previousProcesses: [ProcessKey: Traffic] = [:]
+    @ObservationIgnored private var nextProcesses: [ProcessKey: Traffic] = [:]
+    @ObservationIgnored private var previousRetransmits: [FlowKey: UInt64] = [:]
+    @ObservationIgnored private var nextRetransmits: [FlowKey: UInt64] = [:]
     /// Counters per local socket (pid, transport, local address), to follow a socket whose remote changes.
-    @ObservationIgnored private var previousSockets: [String: Traffic] = [:]
+    @ObservationIgnored private var previousSockets: [SocketKey: Traffic] = [:]
+    @ObservationIgnored private var nextSockets: [SocketKey: Traffic] = [:]
     @ObservationIgnored private var baseline = true
-    /// Entities with connections in the previous sample (their count must go back to 0).
-    @ObservationIgnored private var connected: [any ActivityEntity] = []
+    /// Only entities with recent traffic, connections, or live meters need per-second updates.
+    @ObservationIgnored private var activeApps: [String: AppActivity] = [:]
+    @ObservationIgnored private var activeHosts: [String: HostActivity] = [:]
+    @ObservationIgnored private var activeProcesses: [String: ProcessActivity] = [:]
+    @ObservationIgnored private var activeSites: [String: SiteActivity] = [:]
+    /// Last minute/hour bucket at which historical sliding-window totals were swept.
+    @ObservationIgnored private var lastWindowBucket = -1
+    /// True if historical totals need a full sweep when the UI becomes visible again.
+    @ObservationIgnored private var needsFullWindowSync = false
+    /// Cached `visibleSites` for the current tick and window.
+    @ObservationIgnored private var cachedVisibleSites: [SiteActivity]?
     /// Live 60-second series for the overview sparkline.
     @ObservationIgnored private(set) var recentRates: [Rate] = []
-    /// The sidebar is on screen: its rows' meters follow every sample.
+    /// The sidebar is visible on screen: its rows' meters follow every sample.
     @ObservationIgnored private var rowsLive = true
+    /// Any SwiftUI window or panel showing live store state is currently visible.
+    @ObservationIgnored private var uiActive = true
+    /// At least one sample arrived while `uiActive` was false.
+    @ObservationIgnored private var uiStale = false
+    /// Timestamp of the latest sample, read without triggering SwiftUI observation.
+    @ObservationIgnored private var currentSampleDate: Date?
+    /// Latest live total rate, always up to date even when the UI is hidden.
+    var currentRate: Rate { recentRates.last ?? totalRate }
     /// Called when an app, a host or a place for an app shows up for the first time since launch.
     @ObservationIgnored var onDiscovery: ((Discovery) -> Void)?
     /// Bytes of the last sample, per app id and in all: what the network ledger attributes.
@@ -64,26 +107,20 @@ final class TrafficStore {
         self.names = names
     }
 
-    var now: Int { Int((lastSampleDate ?? Date()).timeIntervalSince1970) }
+    var now: Int { Int((currentSampleDate ?? Date()).timeIntervalSince1970) }
 
     // MARK: - Ingestion
 
     func ingest(_ sample: NetTopSample) {
         let now = Int(sample.date.timeIntervalSince1970)
         var interval = 1.0
-        if let last = lastSampleDate {
+        if let last = currentSampleDate {
             let gap = sample.date.timeIntervalSince(last)
             // After a long pause (sleep, nettop restart) counters are a new baseline, not a burst.
             if gap > 6 { baseline = true }
             interval = min(max(gap, 0.25), 5)
         }
 
-        for entity in connected { entity.connections = 0 }
-        connected.removeAll(keepingCapacity: true)
-
-        var seenFlows = Set<String>()
-        var seenProcesses = Set<String>()
-        var currentSockets: [String: Traffic] = [:]
         var sampleTotal = Traffic.zero
         var sampleByApp: [String: Traffic] = [:]
         var tunnelBytes: UInt64 = 0, flowBytes: UInt64 = 0
@@ -96,34 +133,41 @@ final class TrafficStore {
             let processRow = processActivity(in: app, resolved, now: now)
             add(process.pid, to: \.pids, of: processRow)
 
-            let processKey = "\(process.pid)|\(process.name)"
-            seenProcesses.insert(processKey)
-            let processDelta = delta(processKey, Traffic(bytesIn: process.bytesIn, bytesOut: process.bytesOut), &previousProcesses)
+            let processKey = ProcessKey(pid: process.pid, name: process.name)
+            let processCounters = Traffic(bytesIn: process.bytesIn, bytesOut: process.bytesOut)
+            let processDelta = delta(processKey, processCounters, previous: previousProcesses, next: &nextProcesses)
 
             for flow in process.flows {
-                let remoteAddress = flow.remote.isWildcard ? "*" : (IPAddress.normalize(flow.remote.address) ?? flow.remote.address)
-                let key = "\(process.pid)|\(flow.transport.rawValue)|\(flow.local.address).\(flow.local.port ?? 0)|\(remoteAddress).\(flow.remote.port ?? 0)"
-                seenFlows.insert(key)
+                let remoteAddress = flow.remote.isWildcard ? "*" : normalizeAddress(flow.remote.address)
+                let localPort = flow.local.port ?? 0
+                let remotePort = flow.remote.port ?? 0
+                let key = FlowKey(pid: process.pid, transport: flow.transport, localAddress: flow.local.address,
+                                  localPort: localPort, remoteAddress: remoteAddress, remotePort: remotePort)
                 let counters = Traffic(bytesIn: flow.bytesIn, bytesOut: flow.bytesOut)
                 // A UDP socket that connects changes key: start from its previous counters, not zero.
-                let socketKey = "\(process.pid)|\(flow.transport.rawValue)|\(flow.local.address).\(flow.local.port ?? 0)"
-                if previousFlows[key] == nil, let before = previousSockets[socketKey] { previousFlows[key] = before }
-                currentSockets[socketKey] = counters
-                let flowDelta = delta(key, counters, &previousFlows)
+                let socketKey = SocketKey(pid: process.pid, transport: flow.transport,
+                                          localAddress: flow.local.address, localPort: localPort)
+                let fallbackPrevious = (nextFlows[key] == nil && previousFlows[key] == nil) ? previousSockets[socketKey] : nil
+                nextSockets[socketKey] = counters
+                let flowDelta = delta(key, counters, previous: previousFlows, next: &nextFlows, fallback: fallbackPrevious)
                 flowBytes += flowDelta.total
                 if SpecialHosts.isTunnel(flow.interface), !flowDelta.isZero {
                     tunnelBytes += flowDelta.total
                     tunnel = flow.interface
                 }
 
-                let previousRetx = previousRetransmits[key]
-                previousRetransmits[key] = flow.retransmitted
+                let previousRetx = nextRetransmits[key] ?? previousRetransmits[key]
+                nextRetransmits[key] = flow.retransmitted
                 var retxDelta: UInt64?
                 if let previousRetx, flow.retransmitted >= previousRetx {
-                    retxDelta = flow.retransmitted - previousRetx
-                    app.retransmitted += flow.retransmitted - previousRetx
-                    app.sentForRetransmission += flowDelta.bytesOut
-                    app.loss.add(retransmitted: flow.retransmitted - previousRetx, sent: flowDelta.bytesOut, at: now)
+                    let retx = flow.retransmitted - previousRetx
+                    retxDelta = retx
+                    if retx > 0 || flowDelta.bytesOut > 0 {
+                        app.totalRetransmitted += retx
+                        app.totalSentForRetransmission += flowDelta.bytesOut
+                        app.loss.add(retransmitted: retx, sent: flowDelta.bytesOut, at: now)
+                        activeApps[app.id] = app
+                    }
                 }
 
                 if flow.remote.isWildcard { continue }
@@ -133,7 +177,10 @@ final class TrafficStore {
                 let isConnected = flow.transport == .tcp ? flow.state == "Established" : true
                 let (label, kind, hostname) = label(for: remoteAddress, endpoint: endpoint)
                 let host = hostActivity(in: app, label: label, kind: kind, now: now)
-                host.pending += flowDelta
+                if !flowDelta.isZero {
+                    host.pending += flowDelta
+                    activeHosts[host.id] = host
+                }
                 add(remoteAddress, to: \.addresses, of: host)
                 if let hostname, !host.hostnames.contains(hostname) {
                     host.hostnames.insert(hostname)
@@ -158,14 +205,19 @@ final class TrafficStore {
                 var site: SiteActivity?
                 if let siteID = endpoint.siteID, let place = endpoint.place {
                     let place = siteActivity(siteID, place: place, now: now)
-                    place.pending += flowDelta
+                    if !flowDelta.isZero {
+                        place.pending += flowDelta
+                        activeSites[place.id] = place
+                    }
                     add(remoteAddress, to: \.addresses, of: place)
                     add(label, to: \.labels, of: place)
                     add(app.id, to: \.appIDs, of: place)
                     if let organization = endpoint.organization { add(organization, to: \.organizations, of: place) }
                     if let port = flow.remote.port { add(PortUse(transport: flow.transport, port: port), to: \.ports, of: place) }
                     add(siteID, to: \.siteIDs, of: host)
-                    if let retxDelta { place.loss.add(retransmitted: retxDelta, sent: flowDelta.bytesOut, at: now) }
+                    if let retxDelta, retxDelta > 0 || flowDelta.bytesOut > 0 {
+                        place.loss.add(retransmitted: retxDelta, sent: flowDelta.bytesOut, at: now)
+                    }
                     if !app.siteIDs.contains(siteID) {
                         app.siteIDs.insert(siteID)
                         if let code = place.place.countryCode {
@@ -175,31 +227,44 @@ final class TrafficStore {
                     site = place
                 }
 
-                if let retxDelta { host.loss.add(retransmitted: retxDelta, sent: flowDelta.bytesOut, at: now) }
+                if let retxDelta, retxDelta > 0 || flowDelta.bytesOut > 0 {
+                    host.loss.add(retransmitted: retxDelta, sent: flowDelta.bytesOut, at: now)
+                }
                 if isConnected {
-                    let entities: [any ActivityEntity] = [app, host, processRow] + (site.map { [$0] } ?? [])
-                    for entity in entities {
-                        if entity.connections == 0 { connected.append(entity) }
-                        entity.connections += 1
-                        if let rtt = flow.rtt, rtt > 0 {
-                            entity.rttSamples = (entity.rttSamples.sum + rtt, entity.rttSamples.count + 1)
-                        }
+                    let rtt = (flow.rtt ?? 0) > 0 ? flow.rtt : nil
+                    recordConnection(app, rtt: rtt)
+                    activeApps[app.id] = app
+                    recordConnection(host, rtt: rtt)
+                    activeHosts[host.id] = host
+                    recordConnection(processRow, rtt: rtt)
+                    activeProcesses[processRow.id] = processRow
+                    if let site {
+                        recordConnection(site, rtt: rtt)
+                        activeSites[site.id] = site
                     }
                 }
             }
             // The process total (external interfaces only) also holds sockets closed between samples.
-            app.pending += processDelta
-            processRow.pending += processDelta
-            sampleTotal += processDelta
-            if !processDelta.isZero { sampleByApp[app.id, default: .zero] += processDelta }
+            if !processDelta.isZero {
+                app.pending += processDelta
+                processRow.pending += processDelta
+                activeApps[app.id] = app
+                activeProcesses[processRow.id] = processRow
+                sampleTotal += processDelta
+                sampleByApp[app.id, default: .zero] += processDelta
+            }
         }
 
-        previousFlows = previousFlows.filter { seenFlows.contains($0.key) }
-        previousRetransmits = previousRetransmits.filter { seenFlows.contains($0.key) }
-        previousProcesses = previousProcesses.filter { seenProcesses.contains($0.key) }
-        previousSockets = currentSockets
+        swap(&previousFlows, &nextFlows)
+        nextFlows.removeAll(keepingCapacity: true)
+        swap(&previousRetransmits, &nextRetransmits)
+        nextRetransmits.removeAll(keepingCapacity: true)
+        swap(&previousProcesses, &nextProcesses)
+        nextProcesses.removeAll(keepingCapacity: true)
+        swap(&previousSockets, &nextSockets)
+        nextSockets.removeAll(keepingCapacity: true)
         baseline = false
-        lastSampleDate = sample.date
+        currentSampleDate = sample.date
         lastSampleByApp = sampleByApp
         lastSampleTotal = sampleTotal
         recordTunnel(tunnelBytes, of: flowBytes, interface: tunnel)
@@ -210,8 +275,28 @@ final class TrafficStore {
         recentRates.append(rate)
         if recentRates.count > 60 { recentRates.removeFirst(recentRates.count - 60) }
         applyAll(now: now, interval: interval)
-        totalRate = rate
-        tick += 1
+        if uiActive {
+            if lastSampleDate == nil { lastSampleDate = sample.date }
+            if rate != totalRate { totalRate = rate }
+            tick += 1
+        } else {
+            uiStale = true
+        }
+    }
+
+    private func recordConnection(_ entity: any ActivityEntity, rtt: Double?) {
+        entity.pendingConnections += 1
+        if let rtt {
+            entity.rttSamples = (entity.rttSamples.sum + rtt, entity.rttSamples.count + 1)
+        }
+    }
+
+    private func normalizeAddress(_ raw: String) -> String {
+        if let cached = normalizedAddresses[raw] { return cached }
+        let normalized = IPAddress.normalize(raw) ?? raw
+        if normalizedAddresses.count > 15_000 { normalizedAddresses.removeAll(keepingCapacity: true) }
+        normalizedAddresses[raw] = normalized
+        return normalized
     }
 
     private func recordTunnel(_ bytes: UInt64, of all: UInt64, interface: String?) {
@@ -239,7 +324,7 @@ final class TrafficStore {
             let info: TrackerInfo?
             if let cached = trackerCache[key] { info = cached } else {
                 info = trackers.lookup(hostname, inBrowser: inBrowser)
-                if trackerCache.count > 100_000 { trackerCache.removeAll(keepingCapacity: true) }
+                if trackerCache.count > 20_000 { trackerCache.removeAll(keepingCapacity: true) }
                 trackerCache[key] = info
             }
             if let info { found = info; break }
@@ -260,56 +345,189 @@ final class TrafficStore {
         if !owner[keyPath: keyPath].contains(element) { owner[keyPath: keyPath].insert(element) }
     }
 
-    private func delta(_ key: String, _ current: Traffic, _ table: inout [String: Traffic]) -> Traffic {
-        defer { table[key] = current }
-        guard let previous = table[key] else { return baseline ? .zero : current }
-        return current - previous
+    private func delta<Key: Hashable>(_ key: Key, _ current: Traffic, previous: [Key: Traffic],
+                                      next: inout [Key: Traffic], fallback: Traffic? = nil) -> Traffic {
+        let prior = next[key] ?? previous[key] ?? fallback
+        next[key] = current
+        guard let prior else { return baseline ? .zero : current }
+        return current - prior
     }
 
     private func applyAll(now: Int, interval: Double) {
-        for app in apps.values {
-            app.apply(now: now, interval: interval, window: window)
-            for host in app.hosts.values {
-                host.apply(now: now, interval: interval, window: window)
-                if host.connections > 0, let rtt = host.rtt { host.rttBaseline = LossWindow.baseline(host.rttBaseline, sample: rtt) }
+        let publishUI = uiActive
+        var retiredApps: [String] = []
+        for (id, app) in activeApps {
+            app.apply(now: now, interval: interval, window: window, publishUI: publishUI)
+            if publishUI {
+                if app.totalRetransmitted != app.retransmitted { app.retransmitted = app.totalRetransmitted }
+                if app.totalSentForRetransmission != app.sentForRetransmission {
+                    app.sentForRetransmission = app.totalSentForRetransmission
+                }
             }
-            for process in app.processes.values { process.apply(now: now, interval: interval, window: window) }
+            if !app.staysActive && !app.hasNonZeroMeter { retiredApps.append(id) }
         }
-        for site in sites.values {
-            site.apply(now: now, interval: interval, window: window)
-            if site.connections > 0, let rtt = site.rtt { site.rttBaseline = LossWindow.baseline(site.rttBaseline, sample: rtt) }
+        var retiredHosts: [String] = []
+        for (id, host) in activeHosts {
+            host.apply(now: now, interval: interval, window: window, publishUI: publishUI)
+            if host.liveConnections > 0, let rtt = host.liveRTT {
+                host.rttBaseline = LossWindow.baseline(host.rttBaseline, sample: rtt)
+            }
+            if !host.staysActive && !host.hasNonZeroMeter { retiredHosts.append(id) }
         }
+        var retiredProcesses: [String] = []
+        for (id, process) in activeProcesses {
+            process.apply(now: now, interval: interval, window: window, publishUI: publishUI)
+            if !process.staysActive && !process.hasNonZeroMeter { retiredProcesses.append(id) }
+        }
+        var retiredSites: [String] = []
+        for (id, site) in activeSites {
+            site.apply(now: now, interval: interval, window: window, publishUI: publishUI)
+            if site.liveConnections > 0, let rtt = site.liveRTT {
+                site.rttBaseline = LossWindow.baseline(site.rttBaseline, sample: rtt)
+            }
+            if !site.staysActive { retiredSites.append(id) }
+        }
+
         if rowsLive { refreshMeters(now: now) }
-        refreshAggregates(now: now)
+
+        for id in retiredApps where activeApps[id].map({ !$0.staysActive && !$0.hasNonZeroMeter }) == true {
+            activeApps.removeValue(forKey: id)
+            if !publishUI { needsFullWindowSync = true }
+        }
+        for id in retiredHosts where activeHosts[id].map({ !$0.staysActive && !$0.hasNonZeroMeter }) == true {
+            activeHosts.removeValue(forKey: id)
+            if !publishUI { needsFullWindowSync = true }
+        }
+        for id in retiredProcesses where activeProcesses[id].map({ !$0.staysActive && !$0.hasNonZeroMeter }) == true {
+            activeProcesses.removeValue(forKey: id)
+            if !publishUI { needsFullWindowSync = true }
+        }
+        for id in retiredSites where activeSites[id].map({ !$0.staysActive }) == true {
+            activeSites.removeValue(forKey: id)
+            if !publishUI { needsFullWindowSync = true }
+        }
+
+        // For sliding live windows longer than 5 minutes, old buckets only roll off at minute/hour boundaries.
+        if window.isLive && window.span != .fiveMinutes {
+            let bucket = now / (window.span == .week ? 3600 : 60)
+            if bucket != lastWindowBucket {
+                if publishUI {
+                    lastWindowBucket = bucket
+                    sweepWindowTotals(now: now)
+                } else {
+                    needsFullWindowSync = true
+                }
+            }
+        }
+
+        cachedVisibleSites = nil
+        if publishUI { refreshAggregates(now: now) }
     }
 
-    /// The sidebar's row meters, rebuilt from each entity's last seconds.
-    private func refreshMeters(now: Int) {
+    private func sweepWindowTotals(now: Int) {
         for app in apps.values {
-            let meter = app.stats.meter(now: now)
-            if meter != app.meter { app.meter = meter }
+            let total = app.stats.total(in: window, now: now, lastSeen: app.lastSeen)
+            if total != app.window { app.window = total }
             for host in app.hosts.values {
-                let hostMeter = host.stats.meter(now: now)
-                if hostMeter != host.meter { host.meter = hostMeter }
+                let hostTotal = host.stats.total(in: window, now: now, lastSeen: host.lastSeen)
+                if hostTotal != host.window { host.window = hostTotal }
             }
             for process in app.processes.values {
-                let processMeter = process.stats.meter(now: now)
-                if processMeter != process.meter { process.meter = processMeter }
+                let processTotal = process.stats.total(in: window, now: now, lastSeen: process.lastSeen)
+                if processTotal != process.window { process.window = processTotal }
             }
+        }
+        for site in sites.values {
+            let siteTotal = site.stats.total(in: window, now: now, lastSeen: site.lastSeen)
+            if siteTotal != site.window { site.window = siteTotal }
         }
     }
 
-    /// Window closed: row meters stop; they catch up as soon as the window opens again.
-    func setRowsLive(_ live: Bool) {
-        guard live != rowsLive else { return }
-        rowsLive = live
-        if live { refreshMeters(now: now) }
+    /// The sidebar's row meters, rebuilt only for entities with an active ring or bars still to clear.
+    private func refreshMeters(now: Int) {
+        for app in activeApps.values {
+            updateMeter(app, meter: \.meter, hasNonZero: \.hasNonZeroMeter, now: now)
+        }
+        for host in activeHosts.values {
+            updateMeter(host, meter: \.meter, hasNonZero: \.hasNonZeroMeter, now: now)
+        }
+        for process in activeProcesses.values {
+            updateMeter(process, meter: \.meter, hasNonZero: \.hasNonZeroMeter, now: now)
+        }
+    }
+
+    private func updateMeter<E: ActivityEntity>(_ entity: E, meter: ReferenceWritableKeyPath<E, [Traffic]>,
+                                                hasNonZero: ReferenceWritableKeyPath<E, Bool>, now: Int) {
+        if entity.stats.ring == nil {
+            if entity[keyPath: hasNonZero] {
+                entity[keyPath: meter] = ActivityStats.emptyMeter
+                entity[keyPath: hasNonZero] = false
+            }
+            return
+        }
+        let next = entity.stats.meter(now: now)
+        if next != entity[keyPath: meter] { entity[keyPath: meter] = next }
+        entity[keyPath: hasNonZero] = next.contains { !$0.isZero }
+    }
+
+    /// Window hidden or closed: pause SwiftUI-facing updates and catch up immediately when visible again.
+    func setUIActive(windowVisible: Bool, panelOpen: Bool) {
+        let active = windowVisible || panelOpen
+        let needsMeters = windowVisible && !rowsLive
+        rowsLive = windowVisible
+        let becameActive = active && !uiActive
+        uiActive = active
+        if becameActive && uiStale {
+            syncForUI()
+        } else if needsMeters {
+            refreshMeters(now: now)
+        }
+    }
+
+    /// Catches up all UI-observed properties after samples arrived while hidden.
+    func syncForUI() {
+        let now = self.now
+        uiStale = false
+        if let date = currentSampleDate, lastSampleDate != date { lastSampleDate = date }
+        if needsFullWindowSync {
+            needsFullWindowSync = false
+            for app in apps.values {
+                app.syncObserved(now: now, window: window)
+                if app.totalRetransmitted != app.retransmitted { app.retransmitted = app.totalRetransmitted }
+                if app.totalSentForRetransmission != app.sentForRetransmission {
+                    app.sentForRetransmission = app.totalSentForRetransmission
+                }
+                for host in app.hosts.values { host.syncObserved(now: now, window: window) }
+                for process in app.processes.values { process.syncObserved(now: now, window: window) }
+            }
+            for site in sites.values { site.syncObserved(now: now, window: window) }
+            if window.isLive && window.span != .fiveMinutes {
+                lastWindowBucket = now / (window.span == .week ? 3600 : 60)
+            }
+        } else {
+            for app in activeApps.values {
+                app.syncObserved(now: now, window: window)
+                if app.totalRetransmitted != app.retransmitted { app.retransmitted = app.totalRetransmitted }
+                if app.totalSentForRetransmission != app.sentForRetransmission {
+                    app.sentForRetransmission = app.totalSentForRetransmission
+                }
+            }
+            for host in activeHosts.values { host.syncObserved(now: now, window: window) }
+            for process in activeProcesses.values { process.syncObserved(now: now, window: window) }
+            for site in activeSites.values { site.syncObserved(now: now, window: window) }
+        }
+        cachedVisibleSites = nil
+        let rate = recentRates.last ?? .zero
+        if rate != totalRate { totalRate = rate }
+        if rowsLive { refreshMeters(now: now) }
+        refreshAggregates(now: now)
+        tick += 1
     }
 
     private func refreshAggregates(now: Int) {
         let total = global.total(in: window, now: now, lastSeen: now)
         if total != totalWindow { totalWindow = total }
-        let connections = apps.values.reduce(0) { $0 + $1.connections }
+        let connections = activeApps.values.reduce(0) { $0 + $1.connections }
         if connections != activeConnections { activeConnections = connections }
         let countries = Set(visibleSites.compactMap(\.place.countryCode)).count
         if countries != countryCount { countryCount = countries }
@@ -318,14 +536,13 @@ final class TrafficStore {
     /// Recomputes every total for a new window (span change or navigation in time).
     private func refreshWindow() {
         let now = self.now
-        for app in apps.values {
-            app.window = app.stats.total(in: window, now: now, lastSeen: app.lastSeen)
-            for host in app.hosts.values { host.window = host.stats.total(in: window, now: now, lastSeen: host.lastSeen) }
-            for process in app.processes.values {
-                process.window = process.stats.total(in: window, now: now, lastSeen: process.lastSeen)
-            }
+        sweepWindowTotals(now: now)
+        if window.isLive && window.span != .fiveMinutes {
+            lastWindowBucket = now / (window.span == .week ? 3600 : 60)
+        } else {
+            lastWindowBucket = -1
         }
-        for site in sites.values { site.window = site.stats.total(in: window, now: now, lastSeen: site.lastSeen) }
+        cachedVisibleSites = nil
         refreshAggregates(now: now)
         tick += 1
     }
@@ -378,7 +595,7 @@ final class TrafficStore {
             endpoint.organization = endpoint.owner?.organization.map(HostLabel.cleanOrganization)
             endpoint.siteID = endpoint.place.map(SiteActivity.identifier)
         }
-        if endpoints.count > 50_000 { endpoints.removeAll(keepingCapacity: true) }
+        if endpoints.count > 15_000 { endpoints.removeAll(keepingCapacity: true) }
         endpoints[address] = endpoint
         return endpoint
     }
@@ -405,7 +622,10 @@ final class TrafficStore {
     // MARK: - Queries for views
 
     var visibleSites: [SiteActivity] {
-        sites.values.filter { $0.isVisible(in: window) }
+        if let cached = cachedVisibleSites { return cached }
+        let sites = sites.values.filter { $0.isVisible(in: window) }
+        cachedVisibleSites = sites
+        return sites
     }
 
     func sortedApps(filter: AppFilter, sort: AppSort, search: String) -> [AppActivity] {
@@ -458,7 +678,7 @@ final class TrafficStore {
 
     /// Apps sending or receiving right now, busiest first, whatever window the main view shows.
     func liveApps(limit: Int) -> [AppActivity] {
-        Array(apps.values.filter(\.rate.isActive)
+        Array(activeApps.values.filter(\.rate.isActive)
             .sorted { ($0.rate.total, $1.identity.name) > ($1.rate.total, $0.identity.name) }
             .prefix(limit))
     }
@@ -567,37 +787,81 @@ final class TrafficStore {
         func keep(_ lastSeen: Int, _ buckets: TrafficBuckets) -> Bool {
             !buckets.isEmpty && lastSeen >= now - TrafficBuckets.hourHorizon
         }
+        func trim<T: Hashable>(_ set: inout Set<T>, cap: Int) {
+            if set.count > cap { set = Set(set.prefix(cap)) }
+        }
         var appRecords: [AppRecord] = []
-        for app in apps.values {
+        var expiredApps: [String] = []
+        for (appID, app) in apps {
             app.stats.buckets.prune(now: now)
-            guard keep(app.lastSeen, app.stats.buckets) else { continue }
-            let hosts = app.hosts.values.compactMap { host -> HostRecord? in
+            if !keep(app.lastSeen, app.stats.buckets) {
+                if !app.staysActive && !app.hasNonZeroMeter { expiredApps.append(appID) }
+                continue
+            }
+            var expiredHosts: [String] = []
+            var hosts: [HostRecord] = []
+            for (label, host) in app.hosts {
                 host.stats.buckets.prune(now: now)
-                guard keep(host.lastSeen, host.stats.buckets) else { return nil }
-                return HostRecord(label: host.label, kind: host.kind, hostnames: Array(host.hostnames.prefix(40)),
-                                  addresses: Array(host.addresses.prefix(40)), ports: Array(host.ports.prefix(20)),
-                                  siteIDs: Array(host.siteIDs.prefix(40)), organization: host.organization,
-                                  lastSeen: host.lastSeen, buckets: host.stats.buckets,
-                                  plaintext: host.plaintext.isEmpty ? nil : host.plaintext.sorted(),
-                                  plaintextLastSeen: host.plaintextLastSeen, rttBaseline: host.rttBaseline)
+                if !keep(host.lastSeen, host.stats.buckets) {
+                    if !host.staysActive && !host.hasNonZeroMeter { expiredHosts.append(label) }
+                    continue
+                }
+                trim(&host.hostnames, cap: 80)
+                trim(&host.addresses, cap: 80)
+                trim(&host.ports, cap: 40)
+                trim(&host.siteIDs, cap: 80)
+                hosts.append(HostRecord(label: host.label, kind: host.kind, hostnames: Array(host.hostnames.prefix(40)),
+                                        addresses: Array(host.addresses.prefix(40)), ports: Array(host.ports.prefix(20)),
+                                        siteIDs: Array(host.siteIDs.prefix(40)), organization: host.organization,
+                                        lastSeen: host.lastSeen, buckets: host.stats.buckets,
+                                        plaintext: host.plaintext.isEmpty ? nil : host.plaintext.sorted(),
+                                        plaintextLastSeen: host.plaintextLastSeen, rttBaseline: host.rttBaseline))
             }
-            let processes = app.processes.values.compactMap { process -> ProcessRecord? in
+            for label in expiredHosts { app.hosts.removeValue(forKey: label) }
+
+            var expiredProcesses: [String] = []
+            var processes: [ProcessRecord] = []
+            for (name, process) in app.processes {
                 process.stats.buckets.prune(now: now)
-                guard keep(process.lastSeen, process.stats.buckets) else { return nil }
-                return ProcessRecord(name: process.name, path: process.path, hostLabels: Array(process.hostLabels.prefix(40)),
-                                     lastSeen: process.lastSeen, buckets: process.stats.buckets)
+                if !keep(process.lastSeen, process.stats.buckets) {
+                    if !process.staysActive && !process.hasNonZeroMeter { expiredProcesses.append(name) }
+                    continue
+                }
+                if process.pids.count > 8 {
+                    let live = process.pids.filter { kill($0, 0) == 0 || errno == EPERM }
+                    if live.count != process.pids.count { process.pids = live }
+                }
+                trim(&process.hostLabels, cap: 80)
+                processes.append(ProcessRecord(name: process.name, path: process.path,
+                                               hostLabels: Array(process.hostLabels.prefix(40)),
+                                               lastSeen: process.lastSeen, buckets: process.stats.buckets))
             }
+            for name in expiredProcesses { app.processes.removeValue(forKey: name) }
             appRecords.append(AppRecord(identity: app.identity, lastSeen: app.lastSeen, buckets: app.stats.buckets,
                                         siteIDs: Array(app.siteIDs), hosts: hosts, processes: processes))
         }
-        let siteRecords = sites.values.compactMap { site -> SiteRecord? in
+        for appID in expiredApps { apps.removeValue(forKey: appID) }
+
+        var expiredSites: [String] = []
+        var siteRecords: [SiteRecord] = []
+        for (siteID, site) in sites {
             site.stats.buckets.prune(now: now)
-            guard keep(site.lastSeen, site.stats.buckets) else { return nil }
-            return SiteRecord(id: site.id, place: site.place, addresses: Array(site.addresses.prefix(60)),
-                              labels: Array(site.labels.prefix(60)), organizations: Array(site.organizations.prefix(20)),
-                              appIDs: Array(site.appIDs.prefix(60)), ports: Array(site.ports.prefix(20)),
-                              lastSeen: site.lastSeen, buckets: site.stats.buckets, rttBaseline: site.rttBaseline)
+            if !keep(site.lastSeen, site.stats.buckets) {
+                if !site.staysActive { expiredSites.append(siteID) }
+                continue
+            }
+            trim(&site.addresses, cap: 120)
+            trim(&site.labels, cap: 120)
+            trim(&site.organizations, cap: 40)
+            trim(&site.appIDs, cap: 120)
+            trim(&site.ports, cap: 40)
+            siteRecords.append(SiteRecord(id: site.id, place: site.place, addresses: Array(site.addresses.prefix(60)),
+                                          labels: Array(site.labels.prefix(60)), organizations: Array(site.organizations.prefix(20)),
+                                          appIDs: Array(site.appIDs.prefix(60)), ports: Array(site.ports.prefix(20)),
+                                          lastSeen: site.lastSeen, buckets: site.stats.buckets, rttBaseline: site.rttBaseline))
         }
+        for siteID in expiredSites { sites.removeValue(forKey: siteID) }
+        if !expiredSites.isEmpty { cachedVisibleSites = nil }
         return HistorySnapshot(savedAt: Date(), global: global.buckets, apps: appRecords, sites: siteRecords)
     }
 
@@ -605,8 +869,12 @@ final class TrafficStore {
     func clearHistory() {
         apps.removeAll()
         sites.removeAll()
+        activeApps.removeAll()
+        activeHosts.removeAll()
+        activeProcesses.removeAll()
+        activeSites.removeAll()
+        cachedVisibleSites = nil
         global = ActivityStats()
-        connected.removeAll()
         recentRates.removeAll()
         refreshWindow()
     }

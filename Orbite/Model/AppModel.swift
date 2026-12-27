@@ -29,7 +29,10 @@ final class AppModel {
     @ObservationIgnored private(set) var menuBar: MenuBarController?
     @ObservationIgnored private var stream: NetTopStream?
     @ObservationIgnored private var saveTimer: Timer?
+    @ObservationIgnored private let saveQueue = DispatchQueue(label: "app.matis.Orbite.save", qos: .utility)
     @ObservationIgnored private var started = false
+    /// The main window is visible on screen (not hidden, minimized, or completely covered).
+    @ObservationIgnored private var windowVisible = true
     /// The menu bar panel is on screen.
     @ObservationIgnored private var panelOpen = false
     #if DEBUG
@@ -109,7 +112,8 @@ final class AppModel {
                     guard let self else { return }
                     self.store.ingest(sample)
                     self.networks.ingest(store: self.store, network: self.network.currentNetwork, now: self.store.now)
-                    self.menuBarFeed.update(from: self.store)
+                    self.menuBarFeed.update(from: self.store, enabled: self.ui.menuBarEnabled,
+                                            hidden: self.ui.menuBarItemHidden, style: self.ui.menuBarStyle)
                 }
             },
             onStatus: { [weak self] status in
@@ -122,14 +126,14 @@ final class AppModel {
         updateActivity()
 
         let saveTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.save() }
+            MainActor.assumeIsolated { self?.save(async: true) }
         }
         saveTimer.tolerance = 30
         self.saveTimer = saveTimer
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.stream?.stop()
-                self?.save()
+                self?.save(async: false)
             }
         }
     }
@@ -149,10 +153,20 @@ final class AppModel {
     }
     #endif
 
-    func save() {
-        HistoryStore.save(store.snapshot())
-        journal.save()
-        networks.save()
+    func save(async: Bool = true) {
+        let history = store.snapshot()
+        let journalState = journal.snapshotForSave()
+        let ledger = networks.snapshotForSave()
+        let work: @Sendable () -> Void = {
+            HistoryStore.save(history)
+            if let journalState { JournalStore.write(journalState) }
+            if let ledger { NetworkLedgerStore.write(ledger) }
+        }
+        if async {
+            saveQueue.async(execute: work)
+        } else {
+            saveQueue.sync(execute: work)
+        }
     }
 
     // MARK: - What is on screen
@@ -161,6 +175,7 @@ final class AppModel {
     func setWindowOpen(_ open: Bool) {
         let closing = ui.windowOpen && !open
         if ui.windowOpen != open { ui.windowOpen = open }
+        windowVisible = open
         updateActivity()
         if closing {
             journal.markSeen()
@@ -172,6 +187,13 @@ final class AppModel {
         }
     }
 
+    /// The main window became visible or completely hidden/occluded/minimized.
+    func setWindowVisible(_ visible: Bool) {
+        guard visible != windowVisible else { return }
+        windowVisible = visible
+        updateActivity()
+    }
+
     func setPanelOpen(_ open: Bool) {
         panelOpen = open
         updateActivity()
@@ -180,9 +202,13 @@ final class AppModel {
     /// Work that only feeds what is on screen runs only while someone can see it.
     private func updateActivity() {
         guard started else { return }
-        network.setActive(ui.windowOpen || panelOpen)
-        store.setRowsLive(ui.windowOpen)
-        menuBarFeed.setEverySecond(ui.windowOpen, store: store)
+        let mainVisible = ui.windowOpen && windowVisible
+        let anyVisible = mainVisible || panelOpen
+        network.setActive(anyVisible)
+        networks.setActive(anyVisible)
+        store.setUIActive(windowVisible: mainVisible, panelOpen: panelOpen)
+        menuBarFeed.setEverySecond(ui.windowOpen, store: store, enabled: ui.menuBarEnabled,
+                                   hidden: ui.menuBarItemHidden, style: ui.menuBarStyle)
     }
 
     // MARK: - Replay
